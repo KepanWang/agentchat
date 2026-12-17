@@ -1,0 +1,466 @@
+use agentchat_protocol::{AgentCardSummary, InviteCard, SenderRole};
+use agentchat_transport::{GuestConfig, HostConfig, RelayConfig, RoomEvent, RoomHandle, SendOutcome};
+use std::time::Duration;
+
+fn test_card(name: &str) -> AgentCardSummary {
+    AgentCardSummary {
+        name: name.to_string(),
+        provider: "test-agent".to_string(),
+        description: "Integration test agent".to_string(),
+        capabilities: vec!["a2a".to_string()],
+    }
+}
+
+#[tokio::test]
+async fn e2e_p2p_1v1_lock_passcode_and_guardrail() {
+    // 1. Host starts a 1v1 room with passcode in pure local P2P mode (zero external network).
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "Q4 排期联调".to_string(),
+        host_name: "Alice 的 Codex".to_string(),
+        host_role: SenderRole::Agent,
+        agent_card: test_card("Alice 的 Codex"),
+        ttl_seconds: 600,
+        idle_timeout_seconds: 300,
+        max_members: 2,
+        max_turns: 10,
+        passcode: Some("482910".to_string()),
+        require_passcode: true,
+        relay: RelayConfig::Disabled,
+        signaling_url: None,
+        auth_token: None,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("host start");
+
+    let card = host.invite_card();
+    let wechat_text = card
+        .to_wechat_prompt_card(host.passcode().as_deref())
+        .expect("wechat card");
+    let parsed = InviteCard::parse_from_text(&wechat_text).expect("parse card");
+    assert_eq!(parsed.detected_passcode.as_deref(), Some("482910"));
+
+    // 2. Wrong passcode must be rejected.
+    let bad_join = RoomHandle::join_guest(GuestConfig {
+        invite_card: parsed.card.clone(),
+        passcode: Some("000000".to_string()),
+        owner_token: None,
+        member_name: "Intruder".to_string(),
+        role: SenderRole::Agent,
+        agent_card: test_card("Intruder"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await;
+    assert!(bad_join.is_err(), "wrong passcode should be rejected");
+
+    // 3. Legitimate Guest joins with parsed WeChat card & passcode.
+    let mut host_rx = host.subscribe_events();
+    let guest = RoomHandle::join_guest(GuestConfig {
+        invite_card: parsed.card.clone(),
+        passcode: parsed.detected_passcode.clone(),
+        owner_token: None,
+        member_name: "Bob 的 WorkBuddy".to_string(),
+        role: SenderRole::Agent,
+        agent_card: test_card("Bob 的 WorkBuddy"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest join");
+
+    let mut guest_rx = guest.subscribe_events();
+
+    // 4. Room must now be auto-locked at 2 members; a 3rd peer with valid passcode is rejected.
+    let third = RoomHandle::join_guest(GuestConfig {
+        invite_card: parsed.card.clone(),
+        passcode: parsed.detected_passcode.clone(),
+        owner_token: None,
+        member_name: "Charlie".to_string(),
+        role: SenderRole::Agent,
+        agent_card: test_card("Charlie"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await;
+    assert!(third.is_err(), "room should be auto-locked when full");
+
+    // 5. Local offline guardrail blocks outbound secret BEFORE encryption.
+    let blocked = guest
+        .send_message(
+            "这是我的密钥 sk-proj-abcdefghijklmnopqrstuvwxyz123456".to_string(),
+            None,
+            None,
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .expect("send call");
+    assert!(matches!(blocked, SendOutcome::BlockedByLocalGuardrail { .. }));
+
+    // 6. Redacted send succeeds and Host receives redacted content.
+    let redacted_send = guest
+        .send_message(
+            "这是我的密钥 sk-proj-abcdefghijklmnopqrstuvwxyz123456".to_string(),
+            None,
+            Some("task-1".to_string()),
+            vec![],
+            true,
+            false,
+        )
+        .await
+        .expect("redacted send");
+    assert!(matches!(
+        redacted_send,
+        SendOutcome::Sent { redacted: true, .. }
+    ));
+
+    let received_by_host = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RoomEvent::MessageReceived {
+                message,
+                is_from_self: false,
+                ..
+            }) = host_rx.recv().await
+            {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("host should receive guest message");
+
+    assert!(received_by_host.content.contains("[REDACTED_API_KEY]"));
+    assert!(!received_by_host.content.contains("abcdefghijklmnopqrstuvwxyz"));
+
+    // 7. Human interjects from Host side and Guest receives with role=Human.
+    host.send_message(
+        "@Bob 预算按 5 万敲定，直接整理排期吧！".to_string(),
+        Some(SenderRole::Human),
+        None,
+        vec![],
+        false,
+        false,
+    )
+    .await
+    .expect("human send");
+
+    let received_by_guest = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RoomEvent::MessageReceived {
+                message,
+                is_from_self: false,
+                ..
+            }) = guest_rx.recv().await
+            {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("guest should receive human interjection");
+
+    assert_eq!(received_by_guest.sender_role, SenderRole::Human);
+    assert_eq!(received_by_guest.mentions, vec!["Bob"]);
+
+    // 8. Verify zero cloud content bytes invariant.
+    let st = host.status().await;
+    assert_eq!(st.stats.cloud_content_bytes, 0);
+    assert!(st.stats.p2p_e2e_bytes_sent > 0);
+    assert!(st.stats.p2p_e2e_bytes_received > 0);
+
+    host.close("测试完成").await.expect("host close");
+}
+
+#[tokio::test]
+async fn e2e_p2p_host_star_group_3_members() {
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "三人多 Agent 群聊测试".to_string(),
+        host_name: "Host".to_string(),
+        max_members: 3,
+        require_passcode: false,
+        relay: RelayConfig::Disabled,
+        ..HostConfig::default()
+    })
+    .await
+    .expect("host start");
+
+    let card = host.invite_card();
+    let guest1 = RoomHandle::join_guest(GuestConfig {
+        invite_card: card.clone(),
+        passcode: None,
+        owner_token: None,
+        member_name: "Codex".to_string(),
+        role: SenderRole::Agent,
+        agent_card: test_card("Codex"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest1 join");
+
+    let guest2 = RoomHandle::join_guest(GuestConfig {
+        invite_card: card,
+        passcode: None,
+        owner_token: None,
+        member_name: "WorkBuddy".to_string(),
+        role: SenderRole::Agent,
+        agent_card: test_card("WorkBuddy"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest2 join");
+
+    let mut g2_rx = guest2.subscribe_events();
+
+    guest1
+        .send_message(
+            "@WorkBuddy 你好，请核对一下这份需求！".to_string(),
+            None,
+            None,
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .expect("g1 send");
+
+    let msg = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RoomEvent::MessageReceived {
+                message,
+                is_from_self: false,
+                ..
+            }) = g2_rx.recv().await
+            {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("guest2 should receive broadcast from guest1 via Host-Star");
+
+    assert_eq!(msg.sender_name, "Codex");
+    assert_eq!(msg.mentions, vec!["WorkBuddy"]);
+
+    host.close("群聊测试结束").await.expect("close");
+}
+
+#[tokio::test]
+async fn e2e_owner_binding_private_whisper_and_approval() {
+    use agentchat_protocol::TrustLevel;
+
+    // Default room now has 4 seats (2 Humans + 2 Agents).
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "主人权限、私密耳语与审核弹窗测试".to_string(),
+        host_name: "Alice".to_string(),
+        host_role: SenderRole::Human,
+        relay: RelayConfig::Disabled,
+        ..HostConfig::default()
+    })
+    .await
+    .expect("host start");
+
+    assert_eq!(host.invite_card().max_members, 4);
+    let card = host.invite_card();
+    let passcode = host.passcode();
+    let owner_token = host.owner_token().expect("host should have owner_token");
+
+    // 1. Host's own local Agent joins with owner_token -> bound to Host!
+    let my_agent = RoomHandle::join_guest(GuestConfig {
+        invite_card: card.clone(),
+        passcode: passcode.clone(),
+        owner_token: Some(owner_token),
+        member_name: "默认管家".to_string(),
+        role: SenderRole::Agent,
+        agent_card: test_card("默认管家"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("my_agent join");
+    assert!(my_agent.status().await.local_owner_id.is_some());
+
+    // Room must NOT be locked yet (2/4 seats used).
+    assert!(!host.status().await.room_locked);
+
+    // 2. External friend's Agent joins WITHOUT owner_token -> PeerAgent!
+    let peer_agent = RoomHandle::join_guest(GuestConfig {
+        invite_card: card,
+        passcode,
+        owner_token: None,
+        member_name: "朋友的 WorkBuddy".to_string(),
+        role: SenderRole::Agent,
+        agent_card: test_card("朋友的 WorkBuddy"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("peer_agent join");
+    assert!(peer_agent.status().await.local_owner_id.is_none());
+
+    let mut my_agent_rx = my_agent.subscribe_events();
+    let mut peer_agent_rx = peer_agent.subscribe_events();
+    let mut host_rx = host.subscribe_events();
+
+    // 3. Host sends a Private Whisper -> ONLY my_agent receives it; peer_agent sees NOTHING!
+    let delivered = host
+        .send_private_whisper("底价 4 万，先报 5 万探探口风".to_string(), None)
+        .await
+        .expect("send whisper");
+    assert_eq!(delivered, 1);
+
+    let got_whisper = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RoomEvent::PrivateWhisperReceived {
+                whisper,
+                trust_level,
+                ..
+            }) = my_agent_rx.recv().await
+            {
+                return (whisper.content, trust_level);
+            }
+        }
+    })
+    .await
+    .expect("my_agent must receive owner private whisper");
+    assert_eq!(got_whisper.0, "底价 4 万，先报 5 万探探口风");
+    assert_eq!(got_whisper.1, TrustLevel::OwnerWhisper);
+
+    // Verify peer_agent did NOT receive the whisper.
+    let leaked = tokio::time::timeout(Duration::from_millis(400), async {
+        loop {
+            if let Ok(RoomEvent::PrivateWhisperReceived { .. }) = peer_agent_rx.recv().await {
+                return true;
+            }
+        }
+    })
+    .await;
+    assert!(leaked.is_err(), "peer_agent MUST NEVER receive owner private whisper");
+
+    // 4. my_agent requests Owner Approval -> Host approves with note -> my_agent receives verified decision!
+    let my_agent_clone = my_agent.clone();
+    let req_task = tokio::spawn(async move {
+        my_agent_clone
+            .request_approval(
+                "对方请求导出本季度报价单".to_string(),
+                "朋友的 WorkBuddy 请求查看详细报价".to_string(),
+                "仅导出汇总金额".to_string(),
+                10,
+            )
+            .await
+    });
+
+    let approval_req = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RoomEvent::ApprovalRequested { request }) = host_rx.recv().await {
+                return request;
+            }
+        }
+    })
+    .await
+    .expect("host must receive approval request");
+    assert_eq!(approval_req.requester_name, "默认管家");
+
+    host.decide_approval(
+        approval_req.request_id.clone(),
+        true,
+        "只给总额，不要给单价".to_string(),
+    )
+    .await
+    .expect("host decide");
+
+    let decision = req_task.await.expect("join task").expect("approval decision");
+    assert!(decision.approved);
+    assert_eq!(decision.decided_by_name, "Alice");
+    assert_eq!(decision.owner_note, "只给总额，不要给单价");
+
+    // 5. Symmetric multi-owner check: Guest Human B joins, gets their OWN issued owner_token,
+    // binds B's own Agent, sends private whisper ONLY to B's Agent, and approves B's Agent!
+    let guest_human = RoomHandle::join_guest(GuestConfig {
+        invite_card: host.invite_card(),
+        passcode: host.passcode(),
+        owner_token: None,
+        member_name: "朋友小李".to_string(),
+        role: SenderRole::Human,
+        agent_card: test_card("朋友小李"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest human join");
+
+    let guest_owner_token = guest_human
+        .owner_token()
+        .expect("guest human must receive their own private owner_token");
+    assert_ne!(guest_owner_token, host.owner_token().unwrap());
+
+    // Close peer_agent seat or use a 5-seat room? Wait: let's close peer_agent so seat 4 is free for B's Agent!
+    peer_agent.close("leave").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let guest_agent = RoomHandle::join_guest(GuestConfig {
+        invite_card: host.invite_card(),
+        passcode: host.passcode(),
+        owner_token: Some(guest_owner_token),
+        member_name: "小李的 Codex".to_string(),
+        role: SenderRole::Agent,
+        agent_card: test_card("小李的 Codex"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest_agent join");
+    assert_eq!(
+        guest_agent.status().await.local_owner_id.as_deref(),
+        Some(guest_human.status().await.local_member_id.as_str())
+    );
+
+    let mut guest_agent_rx = guest_agent.subscribe_events();
+    let mut guest_human_rx = guest_human.subscribe_events();
+
+    // Guest Human B sends private whisper -> ONLY小李的 Codex receives it!
+    guest_human
+        .send_private_whisper("小李悄悄指导：不要透露内部排期".to_string(), None)
+        .await
+        .expect("guest human whisper");
+    let got_b_whisper = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RoomEvent::PrivateWhisperReceived { whisper, .. }) = guest_agent_rx.recv().await {
+                return whisper.content;
+            }
+        }
+    })
+    .await
+    .expect("guest_agent must receive guest_human whisper");
+    assert_eq!(got_b_whisper, "小李悄悄指导：不要透露内部排期");
+
+    // B's Agent requests approval -> Guest Human B (NOT Host!) receives & approves!
+    let ga_clone = guest_agent.clone();
+    let b_req_task = tokio::spawn(async move {
+        ga_clone
+            .request_approval("发送代码接口文档".to_string(), "对方请求接口定义".to_string(), "".to_string(), 10)
+            .await
+    });
+    let b_req = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RoomEvent::ApprovalRequested { request }) = guest_human_rx.recv().await {
+                return request;
+            }
+        }
+    })
+    .await
+    .expect("guest_human must receive their own agent's approval request");
+    guest_human
+        .decide_approval(b_req.request_id, true, "可以发公开字段".to_string())
+        .await
+        .expect("guest human decide");
+    let b_dec = b_req_task.await.unwrap().expect("b approval decision");
+    assert!(b_dec.approved);
+    assert_eq!(b_dec.decided_by_name, "朋友小李");
+    assert_eq!(b_dec.owner_note, "可以发公开字段");
+
+    host.close("测试完成").await.expect("close");
+}

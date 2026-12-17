@@ -1,0 +1,88 @@
+name: Release Open-Source CLI (macOS / Linux / Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-cli:
+    name: Build agentchat (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset: agentchat-cli-macos-arm64.tar.gz
+            bin: agentchat
+            archive: tar
+          - os: macos-13
+            target: x86_64-apple-darwin
+            asset: agentchat-cli-macos-x64.tar.gz
+            bin: agentchat
+            archive: tar
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: agentchat-cli-linux-x64.tar.gz
+            bin: agentchat
+            archive: tar
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: agentchat-cli-windows-x64.zip
+            bin: agentchat.exe
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release CLI binary
+        run: cargo build --release --bin agentchat --target ${{ matrix.target }}
+
+      - name: Package archive (Unix)
+        if: matrix.archive == 'tar'
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
+          tar -czf ${{ matrix.asset }} -C dist ${{ matrix.bin }}
+
+      - name: Package archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/"
+          Compress-Archive -Path "dist/${{ matrix.bin }}" -DestinationPath "${{ matrix.asset }}" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  publish-release:
+    needs: build-cli
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

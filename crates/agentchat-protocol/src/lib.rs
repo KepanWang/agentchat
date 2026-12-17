@@ -1,0 +1,17 @@
+pub mod auth;
+pub mod card;
+pub mod wire;
+
+pub use auth::{compute_passcode_proof, generate_nonce_hex, generate_passcode, verify_passcode_proof};
+pub use card::{InviteCard, ParsedInvite};
+pub use wire::{
+    AgentCardSummary, ApprovalDecision, ApprovalRequest, AttachmentMeta, ChatMessage,
+    MemberEventKind, MemberInfo, PrivateWhisper, SenderRole, TrustLevel, WireFrame,
+    extract_mentions,
+};
+
+/// ALPN protocol identifier for AgentChat over iroh QUIC.
+pub const ALPN: &[u8] = b"agentchat/a2a/1";
+
+/// Maximum single wire frame size (16 MiB) to prevent memory exhaustion.
+pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;

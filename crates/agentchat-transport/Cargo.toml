@@ -1,0 +1,19 @@
+[package]
+name = "agentchat-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "iroh QUIC P2P Host-Star room transport with end-to-end encryption, relay fallback, and local guardrail hooks"
+
+[dependencies]
+agentchat-guardrail = { path = "../agentchat-guardrail" }
+agentchat-protocol = { path = "../agentchat-protocol" }
+anyhow.workspace = true
+chrono.workspace = true
+iroh.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

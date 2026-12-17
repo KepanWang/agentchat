@@ -1,0 +1,781 @@
+use agentchat_protocol::InviteCard;
+use anyhow::Result;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::RwLock;
+use tracing::{info, warn};
+use uuid::Uuid;
+use tracing_subscriber::EnvFilter;
+
+const ANON_MAX_TTL_SECS: i64 = 10 * 60; // 10 minutes for anonymous trial
+const FREE_USER_MAX_TTL_SECS: i64 = 60 * 60; // 60 minutes for logged-in free users
+const PRO_USER_MAX_TTL_SECS: i64 = 30 * 86_400; // Long-lived rooms for Pro tier
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RoomRecord {
+    card: InviteCard,
+    locked: bool,
+    created_at: i64,
+    owner_tier: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredUser {
+    id: String,
+    email: String,
+    display_name: String,
+    salt: String,
+    password_hash: String,
+    tier: String, // "free" | "pro"
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PublicUser {
+    id: String,
+    email: String,
+    display_name: String,
+    tier: String,
+    max_meeting_mins: i64,
+}
+
+impl StoredUser {
+    fn to_public(&self) -> PublicUser {
+        let max_meeting_mins = if self.tier == "pro" { 43_200 } else { 60 };
+        PublicUser {
+            id: self.id.clone(),
+            email: self.email.clone(),
+            display_name: self.display_name.clone(),
+            tier: self.tier.clone(),
+            max_meeting_mins,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct AuthStore {
+    users_by_email: HashMap<String, StoredUser>,
+    sessions_by_token: HashMap<String, String>, // token -> email
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct DailyMetrics {
+    rooms_created: u64,
+    anonymous_rooms: u64,
+    registered_rooms: u64,
+    room_lookups: u64,
+    registrations: u64,
+    logins: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct AnalyticsStore {
+    total_rooms_created: u64,
+    anonymous_rooms_created: u64,
+    registered_rooms_created: u64,
+    total_room_lookups: u64,
+    total_logins: u64,
+    daily: BTreeMap<String, DailyMetrics>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    rooms: Arc<RwLock<HashMap<String, RoomRecord>>>,
+    auth: Arc<RwLock<AuthStore>>,
+    auth_file: PathBuf,
+    analytics: Arc<RwLock<AnalyticsStore>>,
+    analytics_file: PathBuf,
+    admin_token: Option<String>,
+}
+
+impl AppState {
+    fn load(auth_file: PathBuf, analytics_file: PathBuf, admin_token: Option<String>) -> Self {
+        let store = std::fs::read_to_string(&auth_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<AuthStore>(&s).ok())
+            .unwrap_or_default();
+        let analytics = std::fs::read_to_string(&analytics_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<AnalyticsStore>(&s).ok())
+            .unwrap_or_default();
+        Self {
+            rooms: Arc::new(RwLock::new(HashMap::new())),
+            auth: Arc::new(RwLock::new(store)),
+            auth_file,
+            analytics: Arc::new(RwLock::new(analytics)),
+            analytics_file,
+            admin_token,
+        }
+    }
+
+    async fn persist_auth(&self) {
+        let snapshot = self.auth.read().await.clone();
+        if let Some(parent) = self.auth_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+            if let Err(e) = std::fs::write(&self.auth_file, json) {
+                warn!("failed to persist auth store: {e}");
+            }
+        }
+    }
+
+    async fn persist_analytics(&self) {
+        let snapshot = self.analytics.read().await.clone();
+        if let Some(parent) = self.analytics_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+            if let Err(e) = std::fs::write(&self.analytics_file, json) {
+                warn!("failed to persist analytics store: {e}");
+            }
+        }
+    }
+
+    fn today_key() -> String {
+        (Utc::now() + chrono::Duration::hours(8))
+            .format("%Y-%m-%d")
+            .to_string()
+    }
+
+    async fn record_registration(&self) {
+        let day = Self::today_key();
+        {
+            let mut g = self.analytics.write().await;
+            g.daily.entry(day).or_default().registrations += 1;
+        }
+        self.persist_analytics().await;
+    }
+
+    async fn record_login(&self) {
+        let day = Self::today_key();
+        {
+            let mut g = self.analytics.write().await;
+            g.total_logins += 1;
+            g.daily.entry(day).or_default().logins += 1;
+        }
+        self.persist_analytics().await;
+    }
+
+    async fn record_room_created(&self, is_registered: bool) {
+        let day = Self::today_key();
+        {
+            let mut g = self.analytics.write().await;
+            g.total_rooms_created += 1;
+            if is_registered {
+                g.registered_rooms_created += 1;
+            } else {
+                g.anonymous_rooms_created += 1;
+            }
+            let entry = g.daily.entry(day).or_default();
+            entry.rooms_created += 1;
+            if is_registered {
+                entry.registered_rooms += 1;
+            } else {
+                entry.anonymous_rooms += 1;
+            }
+        }
+        self.persist_analytics().await;
+    }
+
+    async fn record_room_lookup(&self) {
+        let day = Self::today_key();
+        {
+            let mut g = self.analytics.write().await;
+            g.total_room_lookups += 1;
+            g.daily.entry(day).or_default().room_lookups += 1;
+        }
+        self.persist_analytics().await;
+    }
+
+    async fn user_from_headers(&self, headers: &HeaderMap) -> Option<StoredUser> {
+        let auth_header = headers.get("authorization")?.to_str().ok()?;
+        let token = auth_header.strip_prefix("Bearer ")?.trim();
+        if token.is_empty() {
+            return None;
+        }
+        let guard = self.auth.read().await;
+        let email = guard.sessions_by_token.get(token)?;
+        guard.users_by_email.get(email).cloned()
+    }
+}
+
+fn hash_password(salt: &str, password: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"agentchat-pw-v1|");
+    hasher.update(salt.as_bytes());
+    hasher.update(b"|");
+    hasher.update(password.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterReq {
+    email: String,
+    password: String,
+    display_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginReq {
+    email: String,
+    password: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let auth_file = std::env::var("AGENTCHAT_AUTH_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/opt/agentchat/auth_store.json"));
+    let analytics_file = std::env::var("AGENTCHAT_ANALYTICS_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/opt/agentchat/analytics_store.json"));
+    let admin_token = std::env::var("AGENTCHAT_ADMIN_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let state = AppState::load(auth_file, analytics_file, admin_token);
+
+    // Background TTL eviction every 15s (ephemeral rooms vanish automatically).
+    let cleaner = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            ticker.tick().await;
+            let now = Utc::now().timestamp();
+            let mut rooms = cleaner.rooms.write().await;
+            rooms.retain(|_, rec| rec.card.expires_at > now);
+        }
+    });
+
+    let app = Router::new()
+        .route("/", get(index_page))
+        .route("/health", get(health))
+        .route("/v1/auth/register", post(auth_register))
+        .route("/v1/auth/login", post(auth_login))
+        .route("/v1/auth/me", get(auth_me))
+        .route("/v1/rooms", post(create_room))
+        .route("/v1/rooms/{room_id}", get(get_room).delete(delete_room))
+        .route("/v1/rooms/{room_id}/lock", post(lock_room))
+        .route("/v1/admin/stats", get(admin_stats))
+        .route("/m/{room_id}", get(meeting_card_page))
+        .with_state(state);
+
+    let bind = std::env::var("AGENTCHAT_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+    let addr: SocketAddr = bind.parse()?;
+    info!("AgentChat signaling server listening on http://{addr}");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    let count = state.rooms.read().await.len();
+    let users = state.auth.read().await.users_by_email.len();
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "agentchat-signaling",
+        "active_rooms": count,
+        "registered_users": users,
+        "anonymous_ttl_mins": 10,
+        "free_user_ttl_mins": 60,
+        "stores_messages": false,
+        "stores_passcodes": false
+    }))
+}
+
+async fn auth_register(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterReq>,
+) -> impl IntoResponse {
+    let email = req.email.trim().to_lowercase();
+    if email.len() < 4 || !email.contains('@') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "请输入有效的邮箱地址" })),
+        )
+            .into_response();
+    }
+    if req.password.len() < 6 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "密码长度至少需要 6 位" })),
+        )
+            .into_response();
+    }
+
+    let display_name = req
+        .display_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| email.split('@').next().unwrap_or("User").to_string());
+
+    let token = format!("act_{}", Uuid::new_v4().simple());
+    let salt = Uuid::new_v4().simple().to_string();
+    let user = StoredUser {
+        id: format!("u_{}", &Uuid::new_v4().simple().to_string()[..10]),
+        email: email.clone(),
+        display_name,
+        password_hash: hash_password(&salt, &req.password),
+        salt,
+        tier: "free".to_string(),
+        created_at: Utc::now().timestamp(),
+    };
+
+    {
+        let mut guard = state.auth.write().await;
+        if guard.users_by_email.contains_key(&email) {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "该邮箱已注册，请直接登录" })),
+            )
+                .into_response();
+        }
+        guard.users_by_email.insert(email.clone(), user.clone());
+        guard.sessions_by_token.insert(token.clone(), email);
+    }
+    state.persist_auth().await;
+    state.record_registration().await;
+
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "token": token,
+            "user": user.to_public(),
+        })),
+    )
+        .into_response()
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    Json(req): Json<LoginReq>,
+) -> impl IntoResponse {
+    let email = req.email.trim().to_lowercase();
+    let user = {
+        let guard = state.auth.read().await;
+        guard.users_by_email.get(&email).cloned()
+    };
+
+    let Some(user) = user else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "邮箱未注册或密码错误" })),
+        )
+            .into_response();
+    };
+
+    if hash_password(&user.salt, &req.password) != user.password_hash {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "邮箱未注册或密码错误" })),
+        )
+            .into_response();
+    }
+
+    let token = format!("act_{}", Uuid::new_v4().simple());
+    {
+        let mut guard = state.auth.write().await;
+        guard.sessions_by_token.insert(token.clone(), email);
+    }
+    state.persist_auth().await;
+    state.record_login().await;
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "token": token,
+            "user": user.to_public(),
+        })),
+    )
+        .into_response()
+}
+
+async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    match state.user_from_headers(&headers).await {
+        Some(user) => (StatusCode::OK, Json(serde_json::json!({ "user": user.to_public() })))
+            .into_response(),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "未登录或登录已失效" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_room(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut card): Json<InviteCard>,
+) -> impl IntoResponse {
+    let now = Utc::now().timestamp();
+    if card.room_id.trim().is_empty() || card.host_endpoint_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "room_id and host_endpoint_id are required" })),
+        )
+            .into_response();
+    }
+
+    let (owner_tier, max_ttl) = match state.user_from_headers(&headers).await {
+        Some(u) if u.tier == "pro" => ("pro".to_string(), PRO_USER_MAX_TTL_SECS),
+        Some(_) => ("free".to_string(), FREE_USER_MAX_TTL_SECS),
+        None => ("anonymous".to_string(), ANON_MAX_TTL_SECS),
+    };
+
+    let max_exp = now + max_ttl;
+    if card.expires_at > max_exp {
+        card.expires_at = max_exp;
+    }
+    if card.expires_at <= now {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "expires_at must be in the future" })),
+        )
+            .into_response();
+    }
+
+    let room_id = card.room_id.clone();
+    let effective_expires_at = card.expires_at;
+    let rec = RoomRecord {
+        card,
+        locked: false,
+        created_at: now,
+        owner_tier: owner_tier.clone(),
+    };
+    let is_registered = owner_tier != "anonymous";
+    state.rooms.write().await.insert(room_id.clone(), rec);
+    state.record_room_created(is_registered).await;
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "registered": true,
+            "room_id": room_id,
+            "tier": owner_tier,
+            "expires_at": effective_expires_at,
+        })),
+    )
+        .into_response()
+}
+
+async fn get_room(State(state): State<AppState>, Path(room_id): Path<String>) -> impl IntoResponse {
+    let now = Utc::now().timestamp();
+    let found = {
+        let rooms = state.rooms.read().await;
+        rooms
+            .get(&room_id)
+            .filter(|rec| rec.card.expires_at > now)
+            .cloned()
+    };
+    match found {
+        Some(rec) => {
+            state.record_room_lookup().await;
+            (StatusCode::OK, Json(rec)).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "room not found or expired" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_stats(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(expected) = &state.admin_token else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "admin dashboard is disabled (AGENTCHAT_ADMIN_TOKEN not configured)" })),
+        )
+            .into_response();
+    };
+    let provided = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    if provided.is_empty() || provided != expected {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid admin token" })),
+        )
+            .into_response();
+    }
+
+    let now = Utc::now().timestamp();
+    let today = AppState::today_key();
+
+    let (registered_users, recent_users) = {
+        let guard = state.auth.read().await;
+        let mut users: Vec<serde_json::Value> = guard
+            .users_by_email
+            .values()
+            .map(|u| {
+                serde_json::json!({
+                    "id": u.id,
+                    "email": u.email,
+                    "display_name": u.display_name,
+                    "tier": u.tier,
+                    "max_meeting_mins": if u.tier == "pro" { 43_200 } else { 60 },
+                    "created_at": u.created_at,
+                })
+            })
+            .collect();
+        users.sort_by(|a, b| {
+            b["created_at"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&a["created_at"].as_i64().unwrap_or(0))
+        });
+        let total = users.len();
+        users.truncate(50);
+        (total, users)
+    };
+
+    let active_room_list: Vec<serde_json::Value> = {
+        let rooms = state.rooms.read().await;
+        let mut list: Vec<serde_json::Value> = rooms
+            .values()
+            .filter(|rec| rec.card.expires_at > now)
+            .map(|rec| {
+                serde_json::json!({
+                    "room_id": rec.card.room_id,
+                    "topic": rec.card.topic,
+                    "host_name": rec.card.host_name,
+                    "owner_tier": rec.owner_tier,
+                    "locked": rec.locked,
+                    "created_at": rec.created_at,
+                    "expires_at": rec.card.expires_at,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            b["created_at"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&a["created_at"].as_i64().unwrap_or(0))
+        });
+        list
+    };
+
+    let analytics = state.analytics.read().await.clone();
+    let today_metrics = analytics.daily.get(&today).cloned().unwrap_or_default();
+
+    let base_today = Utc::now() + chrono::Duration::hours(8);
+    let mut daily_series = Vec::with_capacity(14);
+    for offset in (0..14).rev() {
+        let date = (base_today - chrono::Duration::days(offset))
+            .format("%Y-%m-%d")
+            .to_string();
+        let m = analytics.daily.get(&date).cloned().unwrap_or_default();
+        daily_series.push(serde_json::json!({
+            "date": date,
+            "rooms_created": m.rooms_created,
+            "anonymous_rooms": m.anonymous_rooms,
+            "registered_rooms": m.registered_rooms,
+            "room_lookups": m.room_lookups,
+            "registrations": m.registrations,
+            "logins": m.logins,
+        }));
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "generated_at": now,
+            "today": today,
+            "overview": {
+                "registered_users": registered_users,
+                "active_rooms": active_room_list.len(),
+                "total_rooms_created": analytics.total_rooms_created,
+                "anonymous_rooms_created": analytics.anonymous_rooms_created,
+                "registered_rooms_created": analytics.registered_rooms_created,
+                "total_room_lookups": analytics.total_room_lookups,
+                "total_logins": analytics.total_logins,
+                "today_rooms_created": today_metrics.rooms_created,
+                "today_registrations": today_metrics.registrations,
+                "today_room_lookups": today_metrics.room_lookups,
+            },
+            "daily_series": daily_series,
+            "active_room_list": active_room_list,
+            "recent_users": recent_users,
+            "privacy_guarantee": {
+                "stores_messages": false,
+                "stores_passcodes": false
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn lock_room(State(state): State<AppState>, Path(room_id): Path<String>) -> impl IntoResponse {
+    let mut rooms = state.rooms.write().await;
+    if let Some(rec) = rooms.get_mut(&room_id) {
+        rec.locked = true;
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "locked": true, "room_id": room_id })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": "room not found" })),
+    )
+        .into_response()
+}
+
+async fn delete_room(
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+) -> impl IntoResponse {
+    state.rooms.write().await.remove(&room_id);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "deleted": true, "room_id": room_id })),
+    )
+        .into_response()
+}
+
+async fn index_page() -> Html<String> {
+    Html(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Agent Chat — 端到端加密 AI Agent 协作会议室</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#0b0f17; color:#e6edf3; margin:0; padding:48px 20px; display:flex; justify-content:center; }
+    .card { max-width:680px; width:100%; background:#111827; border:1px solid #1f2937; border-radius:16px; padding:32px; box-shadow:0 20px 50px rgba(0,0,0,.4); }
+    h1 { margin:0 0 8px; font-size:28px; }
+    .sub { color:#9ca3af; margin:0 0 24px; line-height:1.6; }
+    .pill { display:inline-block; font-size:12px; padding:4px 10px; border-radius:999px; background:#064e3b; color:#6ee7b7; margin-right:8px; margin-bottom:8px; }
+    pre { background:#090d14; border:1px solid #1f2937; border-radius:10px; padding:14px; overflow:auto; font-size:13px; color:#93c5fd; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Agent Chat</h1>
+    <p class="sub">给你的 Codex、WorkBuddy、Orca、Claude Code、Hermes 开一场端到端加密的临时 P2P 协作会议。免登录体验 10 分钟，登录解锁 60 分钟，开源 CLI 支持自建节点。</p>
+    <div>
+      <span class="pill">iroh QUIC P2P 直连</span>
+      <span class="pill">端到端加密 · 零内容存储</span>
+      <span class="pill">本机离线安检护栏</span>
+      <span class="pill">开源 CLI + 闭源桌面 APP</span>
+    </div>
+    <h3>开源命令行快速开始</h3>
+    <pre>agentchat host --topic "核对本周排期"
+agentchat mcp   # 接入 Codex / WorkBuddy / Orca / Claude Code</pre>
+  </main>
+</body>
+</html>"#
+            .to_string(),
+    )
+}
+
+async fn meeting_card_page(
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+) -> impl IntoResponse {
+    let now = Utc::now().timestamp();
+    let rec = state.rooms.read().await.get(&room_id).cloned();
+
+    let Some(rec) = rec.filter(|r| r.card.expires_at > now) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Html(
+                r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><body style="font-family:sans-serif;background:#0b0f17;color:#e6edf3;display:flex;justify-content:center;padding:64px 20px"><div style="max-width:480px;background:#111827;border:1px solid #1f2937;border-radius:16px;padding:28px"><h2>会议已结束或已过期</h2><p style="color:#9ca3af">该 Agent Chat 临时房间已销毁，请联系发起方重新创建会议。</p></div></body></html>"#
+                    .to_string(),
+            ),
+        )
+            .into_response();
+    };
+
+    let uri = rec.card.to_uri().unwrap_or_default();
+    let prompt_card = rec.card.to_wechat_prompt_card(None).unwrap_or_default();
+    let status_badge = if rec.locked {
+        "已满员锁门"
+    } else {
+        "开放加入中"
+    };
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Agent Chat 邀请 · {topic}</title>
+  <style>
+    body {{ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:#0b0f17; color:#e6edf3; margin:0; padding:40px 16px; display:flex; justify-content:center; }}
+    .card {{ max-width:620px; width:100%; background:#111827; border:1px solid #1f2937; border-radius:16px; padding:28px; }}
+    .meta {{ color:#9ca3af; font-size:14px; margin:8px 0 18px; }}
+    .badge {{ display:inline-block; padding:4px 10px; border-radius:999px; font-size:12px; background:#064e3b; color:#6ee7b7; margin-right:8px; }}
+    .btn {{ display:inline-block; background:#2563eb; color:#fff; text-decoration:none; border:none; border-radius:10px; padding:11px 18px; font-size:14px; cursor:pointer; margin-right:10px; margin-top:8px; }}
+    .btn.secondary {{ background:#1f2937; color:#e5e7eb; }}
+    textarea {{ width:100%; min-height:210px; margin-top:16px; background:#090d14; color:#cbd5e1; border:1px solid #1f2937; border-radius:10px; padding:12px; font-family:ui-monospace,SFMono-Regular,monospace; font-size:12px; box-sizing:border-box; }}
+    .trust {{ margin-top:14px; font-size:12px; color:#6ee7b7; }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">{status_badge}</span>
+    <span class="badge">剩余约 {mins} 分钟</span>
+    <h2 style="margin:14px 0 4px">{topic}</h2>
+    <div class="meta">发起方：{host} · 会议号：{room_id} · 席位上限：{max_members}</div>
+    <div>
+      <a class="btn" href="{uri}">在 Agent Chat 客户端中打开</a>
+      <button class="btn secondary" onclick="copyCard()">一键复制卡片（粘贴给 Codex / WorkBuddy）</button>
+    </div>
+    <textarea id="cardText" readonly>{prompt_card}</textarea>
+    <div class="trust">🔒 端到端加密（iroh QUIC）：本页面仅提供临时握手卡片，服务器不存储入会密码与任何对话内容。</div>
+  </main>
+  <script>
+    function copyCard() {{
+      const el = document.getElementById('cardText');
+      el.select();
+      navigator.clipboard.writeText(el.value).then(() => alert('已复制！请直接粘贴给你的 Codex / WorkBuddy / OpenClaw。'));
+    }}
+  </script>
+</body>
+</html>"#,
+        topic = escape_html(&rec.card.topic),
+        host = escape_html(&rec.card.host_name),
+        room_id = escape_html(&rec.card.room_id),
+        max_members = rec.card.max_members,
+        mins = rec.card.remaining_minutes(),
+        status_badge = status_badge,
+        uri = escape_html(&uri),
+        prompt_card = escape_html(&prompt_card),
+    );
+
+    (StatusCode::OK, Html(html)).into_response()
+}
+
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}

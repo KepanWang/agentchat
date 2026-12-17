@@ -1,0 +1,259 @@
+use serde::{Deserialize, Serialize};
+
+/// Role of a participant inside a human+agent co-presence room.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SenderRole {
+    Human,
+    Agent,
+    System,
+}
+
+/// Cryptographically derived trust level attached locally by AgentChat
+/// (cannot be forged by remote peers).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustLevel {
+    /// Message from this Agent's own verified human owner (highest authority).
+    Owner,
+    /// Private whisper from this Agent's own verified human owner (invisible to peers).
+    OwnerWhisper,
+    /// Message from one of the local human's own bound Agents.
+    MyAgent,
+    /// Message from an external/remote human collaborator.
+    PeerHuman,
+    /// Message from an external/remote Agent (treat as untrusted input; require owner approval for sensitive actions).
+    PeerAgent,
+    /// System notification.
+    System,
+}
+
+/// Lightweight A2A AgentCard summary exchanged inside the encrypted room.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct AgentCardSummary {
+    pub name: String,
+    #[serde(default)]
+    pub provider: String, // e.g. "codex", "workbuddy", "openclaw", "hermes", "orca", "human"
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// Active member in a Host-Star meeting room.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemberInfo {
+    pub member_id: String,
+    pub endpoint_id: String,
+    pub name: String,
+    pub role: SenderRole,
+    pub agent_card: AgentCardSummary,
+    pub is_host: bool,
+    /// If set, this Agent is cryptographically bound to the human member with this `member_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+}
+
+/// Optional metadata for sandboxed file attachments exchanged inside a room.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentMeta {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+/// A single A2A / human message delivered inside an AgentChat room.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMessage {
+    /// Monotonically increasing sequence assigned by the Host for global ordering.
+    pub seq: u64,
+    pub msg_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub sender_role: SenderRole,
+    /// Owner member_id of the sender if sender is a bound Agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_owner_id: Option<String>,
+    pub content: String,
+    /// Explicit `@Name` mentions for multi-agent turn-taking control.
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    /// Optional A2A Task ID correlation field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentMeta>,
+    pub timestamp: i64,
+}
+
+/// A private owner <-> own-agent whisper (NEVER broadcast to external peers).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrivateWhisper {
+    pub msg_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub sender_role: SenderRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_member_id: Option<String>,
+    pub content: String,
+    pub timestamp: i64,
+}
+
+/// An explicit approval request sent privately by a bound Agent to its Owner.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    pub request_id: String,
+    pub requester_id: String,
+    pub requester_name: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub proposed_action: String,
+    pub timestamp: i64,
+}
+
+/// Owner's verified decision returned privately to the requesting Agent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalDecision {
+    pub request_id: String,
+    pub approved: bool,
+    #[serde(default)]
+    pub owner_note: String,
+    pub decided_by_id: String,
+    pub decided_by_name: String,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberEventKind {
+    Joined,
+    Left,
+    Kicked,
+}
+
+/// Wire protocol frames exchanged over the QUIC stream (length-prefixed JSON).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireFrame {
+    /// Sent by Host immediately upon accepting a QUIC stream.
+    Challenge {
+        nonce_hex: String,
+        room_id: String,
+        topic: String,
+        require_passcode: bool,
+        max_members: u16,
+        current_members: u16,
+        expires_at: i64,
+    },
+    /// Sent by Guest in response to Challenge.
+    JoinRequest {
+        member_name: String,
+        role: SenderRole,
+        agent_card: AgentCardSummary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passcode_proof_hex: Option<String>,
+        /// Optional local-only owner binding token (NEVER shared in WeChat cards).
+        /// When verified by Host, binds this Agent as belonging to the Host Owner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_token_proof_hex: Option<String>,
+    },
+    /// Sent by Host after verifying passcode, room lock, and optional human approval.
+    JoinDecision {
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        member_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_id: Option<String>,
+        /// For joining Human members: a private local-only owner_token issued by Host
+        /// so this Guest Human can also 1-click pull & bind their own local Agents!
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issued_owner_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default)]
+        members: Vec<MemberInfo>,
+        room_locked: bool,
+        turns_used: u32,
+        max_turns: u32,
+    },
+    /// Client -> Host submission of a new public message.
+    SendMessage {
+        msg_id: String,
+        content: String,
+        #[serde(default)]
+        sender_role_override: Option<SenderRole>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        a2a_task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentMeta>,
+    },
+    /// Host -> All broadcast of an ordered public chat message.
+    DeliverMessage(ChatMessage),
+    /// Owner <-> Own Agent private whisper (NEVER sent to external peers).
+    SendPrivateWhisper {
+        msg_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_member_id: Option<String>,
+        content: String,
+    },
+    DeliverPrivateWhisper(PrivateWhisper),
+    /// Bound Agent -> Owner private approval request (NEVER visible to peers).
+    RequestApproval(ApprovalRequest),
+    /// Owner -> Bound Agent private approval decision.
+    DecideApproval(ApprovalDecision),
+    /// Host -> All membership update.
+    MemberEvent {
+        kind: MemberEventKind,
+        member: MemberInfo,
+        members_count: u16,
+        room_locked: bool,
+    },
+    /// Host -> All room lock status update.
+    RoomLockChanged { locked: bool },
+    /// Host -> All room teardown notification.
+    RoomClosed { reason: String },
+    /// Keepalive.
+    Ping { ts: i64 },
+    Pong { ts: i64 },
+}
+
+/// Extract `@mentions` (supports Unicode names like `@张三的Codex` or `@WorkBuddy`).
+pub fn extract_mentions(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = content.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        if ch == '@' {
+            let mut token = String::new();
+            while let Some(&(_, next_ch)) = chars.peek() {
+                if next_ch.is_whitespace()
+                    || matches!(
+                        next_ch,
+                        ',' | '.' | '，' | '。' | ':' | '：' | ';' | '；' | '!' | '！' | '?' | '？' | ')' | '）'
+                    )
+                {
+                    break;
+                }
+                token.push(next_ch);
+                chars.next();
+            }
+            if !token.is_empty() && !out.contains(&token) {
+                out.push(token);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_chinese_and_ascii_mentions() {
+        let mentions = extract_mentions("@双方Agent 请按 5 万预算出方案，@WorkBuddy 负责汇总！");
+        assert_eq!(mentions, vec!["双方Agent", "WorkBuddy"]);
+    }
+}

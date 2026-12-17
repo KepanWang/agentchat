@@ -1,0 +1,12 @@
+[package]
+name = "agentchat-discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only local discovery scanner and 1-click launcher for installed AI Agents/BOTs (Orca bots, Hermes profiles, Codex, Claude Code, OpenClaw, WorkBuddy)"
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true

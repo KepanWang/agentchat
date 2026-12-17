@@ -1,0 +1,43 @@
+services:
+  signaling:
+    build:
+      context: ../..
+      dockerfile: server/deploy/Dockerfile
+    container_name: agentchat-signaling
+    restart: unless-stopped
+    environment:
+      - AGENTCHAT_BIND=0.0.0.0:8080
+      - RUST_LOG=info
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  iroh-relay:
+    image: n0computer/iroh-relay:latest
+    container_name: agentchat-iroh-relay
+    restart: unless-stopped
+    volumes:
+      - ./relay.toml:/etc/iroh-relay/relay.toml:ro
+    command: ["--config-path", "/etc/iroh-relay/relay.toml"]
+    ports:
+      - "127.0.0.1:3340:3340"
+      - "3478:3478/udp"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: agentchat-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - signaling
+      - iroh-relay
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,9 @@
+/target
+/desktop/
+/dist-releases/
+/website/
+Cargo.lock
+.DS_Store
+*.log
+.env
+/.cargo/config.toml

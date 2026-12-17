@@ -1,0 +1,9 @@
+# 部署到你的服务器前，请将下方域名替换为你的实际域名（需解析到服务器公网 IP）
+
+chat.your-domain.com {
+    reverse_proxy signaling:8080
+}
+
+relay.your-domain.com {
+    reverse_proxy iroh-relay:3340
+}

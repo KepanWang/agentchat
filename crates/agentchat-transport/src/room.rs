@@ -1,0 +1,1845 @@
+use crate::framing::{read_frame, write_frame};
+use agentchat_guardrail::{GuardrailReport, LocalGuardrail};
+use agentchat_protocol::{
+    ALPN, AgentCardSummary, ApprovalDecision, ApprovalRequest, AttachmentMeta, ChatMessage,
+    InviteCard, MemberEventKind, MemberInfo, PrivateWhisper, SenderRole, TrustLevel, WireFrame,
+    compute_passcode_proof, extract_mentions, generate_nonce_hex, generate_passcode,
+    verify_passcode_proof,
+};
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+/// Relay strategy for iroh P2P connectivity.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum RelayConfig {
+    /// Use iroh's default public relays for zero-config internet traversal.
+    #[default]
+    Default,
+    /// Use a custom relay server (e.g. your own self-hosted iroh-relay instance).
+    Custom { url: String },
+    /// Disable relays completely (pure local/LAN direct QUIC P2P).
+    Disabled,
+}
+
+/// Configuration for hosting a new ephemeral AgentChat meeting room.
+#[derive(Debug, Clone)]
+pub struct HostConfig {
+    pub topic: String,
+    pub host_name: String,
+    pub host_role: SenderRole,
+    pub agent_card: AgentCardSummary,
+    pub ttl_seconds: u64,
+    pub idle_timeout_seconds: u64,
+    /// Total seats including both Humans and Agents.
+    /// Defaults to 4 (2 Humans + 2 Agents for a 1v1 collaborative meeting).
+    pub max_members: u16,
+    pub max_turns: u32,
+    /// If `Some(code)`, uses that passcode. If `None` and `require_passcode` is true, generates a 6-digit code.
+    pub passcode: Option<String>,
+    pub require_passcode: bool,
+    pub relay: RelayConfig,
+    /// Optional cloud signaling server URL (e.g. `https://api.example.com`).
+    /// Passcode, owner_token, whispers, and chat messages are NEVER sent to the signaling server.
+    pub signaling_url: Option<String>,
+    /// Optional user auth bearer token (determines 10m anonymous vs 60m logged-in TTL on cloud signaling).
+    pub auth_token: Option<String>,
+    pub guardrail_block_high: bool,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            topic: "临时 Agent 协作会议".to_string(),
+            host_name: "Host".to_string(),
+            host_role: SenderRole::Human,
+            agent_card: AgentCardSummary {
+                name: "Host".to_string(),
+                provider: "agentchat".to_string(),
+                description: "AgentChat host participant".to_string(),
+                capabilities: vec!["a2a".to_string(), "mcp".to_string()],
+            },
+            ttl_seconds: 3600,
+            idle_timeout_seconds: 900,
+            max_members: 4,
+            max_turns: 50,
+            passcode: None,
+            require_passcode: true,
+            relay: RelayConfig::Default,
+            signaling_url: None,
+            auth_token: None,
+            guardrail_block_high: true,
+        }
+    }
+}
+
+/// Configuration for joining an existing room as a Guest (or as an Owner's bound local Agent).
+#[derive(Debug, Clone)]
+pub struct GuestConfig {
+    pub invite_card: InviteCard,
+    pub passcode: Option<String>,
+    /// Optional local-only owner binding token (NEVER shared in WeChat cards).
+    pub owner_token: Option<String>,
+    pub member_name: String,
+    pub role: SenderRole,
+    pub agent_card: AgentCardSummary,
+    pub relay: RelayConfig,
+    pub guardrail_block_high: bool,
+}
+
+/// Real-time transparent network statistics (proving zero cloud content upload).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NetworkStats {
+    pub p2p_e2e_bytes_sent: u64,
+    pub p2p_e2e_bytes_received: u64,
+    pub cloud_signaling_bytes: u64,
+    pub cloud_content_bytes: u64, // Always 0 by architectural invariant!
+}
+
+/// Live room snapshot for UI / MCP `meeting_status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomStatus {
+    pub room_id: String,
+    pub topic: String,
+    pub is_host: bool,
+    pub local_member_id: String,
+    pub local_owner_id: Option<String>,
+    pub local_endpoint_id: String,
+    pub members: Vec<MemberInfo>,
+    pub max_members: u16,
+    pub room_locked: bool,
+    pub turns_used: u32,
+    pub max_turns: u32,
+    pub expires_at: i64,
+    pub closed: bool,
+    /// Whether encrypted relay fallback is permitted by user (`false` = strict direct P2P only).
+    pub allow_relay: bool,
+    /// Latest measured end-to-end RTT latency in milliseconds (from QUIC Ping/Pong).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+    pub stats: NetworkStats,
+}
+
+/// Result of attempting to send a public message (may be blocked locally by guardrail).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SendOutcome {
+    Sent {
+        msg_id: String,
+        seq: Option<u64>,
+        redacted: bool,
+        guardrail: GuardrailReport,
+    },
+    BlockedByLocalGuardrail {
+        guardrail: GuardrailReport,
+        hint: String,
+    },
+}
+
+/// Events pushed to local subscribers (Desktop GUI, CLI, or MCP `meeting_wait`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum RoomEvent {
+    MessageReceived {
+        message: ChatMessage,
+        is_from_self: bool,
+        /// Authoritative locally computed trust level (`owner`, `my_agent`, `peer_human`, `peer_agent`).
+        trust_level: TrustLevel,
+        /// Non-empty if our local offline guardrail flagged suspicious prompt injection.
+        inbound_guardrail: GuardrailReport,
+    },
+    /// Private whisper between Owner and Owner's own bound Agent (invisible to external peers).
+    PrivateWhisperReceived {
+        whisper: PrivateWhisper,
+        is_from_self: bool,
+        trust_level: TrustLevel,
+    },
+    /// Bound Agent requesting Owner's interactive approval inside the Desktop UI.
+    ApprovalRequested {
+        request: ApprovalRequest,
+    },
+    /// Owner's verified decision returned privately to the requesting Agent.
+    ApprovalDecided {
+        decision: ApprovalDecision,
+    },
+    MemberChanged {
+        kind: MemberEventKind,
+        member: MemberInfo,
+        members_count: u16,
+        room_locked: bool,
+    },
+    RoomLockChanged {
+        locked: bool,
+    },
+    RoomClosed {
+        reason: String,
+    },
+}
+
+struct AtomicStats {
+    p2p_sent: AtomicU64,
+    p2p_recv: AtomicU64,
+    cloud_sig: AtomicU64,
+}
+
+impl AtomicStats {
+    fn new() -> Self {
+        Self {
+            p2p_sent: AtomicU64::new(0),
+            p2p_recv: AtomicU64::new(0),
+            cloud_sig: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> NetworkStats {
+        NetworkStats {
+            p2p_e2e_bytes_sent: self.p2p_sent.load(Ordering::Relaxed),
+            p2p_e2e_bytes_received: self.p2p_recv.load(Ordering::Relaxed),
+            cloud_signaling_bytes: self.cloud_sig.load(Ordering::Relaxed),
+            cloud_content_bytes: 0,
+        }
+    }
+}
+
+fn compute_trust_level(
+    msg: &ChatMessage,
+    local_member_id: &str,
+    local_owner_id: Option<&str>,
+) -> TrustLevel {
+    if msg.sender_role == SenderRole::System {
+        return TrustLevel::System;
+    }
+    if local_owner_id == Some(msg.sender_id.as_str()) {
+        return TrustLevel::Owner;
+    }
+    if msg.sender_owner_id.as_deref() == Some(local_member_id) {
+        return TrustLevel::MyAgent;
+    }
+    if msg.sender_id == local_member_id {
+        return TrustLevel::Owner;
+    }
+    match msg.sender_role {
+        SenderRole::Human => TrustLevel::PeerHuman,
+        SenderRole::Agent => TrustLevel::PeerAgent,
+        SenderRole::System => TrustLevel::System,
+    }
+}
+
+async fn bind_iroh_endpoint(relay: &RelayConfig, alpns: Vec<Vec<u8>>) -> Result<Endpoint> {
+    let builder = match relay {
+        RelayConfig::Default => Endpoint::builder(presets::N0).alpns(alpns),
+        RelayConfig::Disabled => Endpoint::builder(presets::Minimal)
+            .alpns(alpns)
+            .relay_mode(RelayMode::Disabled),
+        RelayConfig::Custom { url } => {
+            let relay_url = RelayUrl::from_str(url)
+                .with_context(|| format!("无效的自定义中继 URL: {url}"))?;
+            let relay_map = RelayMap::from_iter([relay_url]);
+            Endpoint::builder(presets::Minimal)
+                .alpns(alpns)
+                .relay_mode(RelayMode::Custom(relay_map))
+        }
+    };
+    let ep = builder.bind().await.context("绑定 iroh QUIC 端点失败")?;
+    if !matches!(relay, RelayConfig::Disabled) {
+        let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
+    }
+    Ok(ep)
+}
+
+fn generate_room_id() -> String {
+    let raw = Uuid::new_v4().simple().to_string();
+    format!("ac-{}-{}", &raw[..4], &raw[4..8])
+}
+
+fn generate_owner_token() -> String {
+    format!("own_{}", Uuid::new_v4().simple())
+}
+
+/// Unified handle for either a Host-Star meeting room or a Guest session.
+#[derive(Clone)]
+pub enum RoomHandle {
+    Host(Arc<HostRoomInner>),
+    Guest(Arc<GuestSessionInner>),
+}
+
+pub struct HostRoomInner {
+    endpoint: Endpoint,
+    invite_card: InviteCard,
+    passcode: Option<String>,
+    /// Local-only secret token for the Host human itself.
+    owner_token: String,
+    /// Map of `human_member_id -> private owner_token` supporting symmetric multi-owner rooms
+    /// (both Host Human and Guest Humans can bind their own local Agents!).
+    owner_tokens: RwLock<HashMap<String, String>>,
+    local_member: MemberInfo,
+    guardrail: LocalGuardrail,
+    signaling_url: Option<String>,
+    members: RwLock<Vec<MemberInfo>>,
+    peer_txs: RwLock<HashMap<String, mpsc::Sender<WireFrame>>>,
+    /// Map of pending `request_id -> (requester_agent_id, owner_human_id)` for symmetric approval routing.
+    approval_routes: RwLock<HashMap<String, (String, String)>>,
+    manual_locked: AtomicBool,
+    seq: AtomicU64,
+    turns_used: AtomicU32,
+    failed_auth_attempts: AtomicU32,
+    closed: AtomicBool,
+    allow_relay: bool,
+    latency_ms: AtomicU32, // 0 means not measured yet
+    last_activity_ts: AtomicU64,
+    stats: AtomicStats,
+    events_tx: broadcast::Sender<RoomEvent>,
+}
+
+pub struct GuestSessionInner {
+    endpoint: Endpoint,
+    invite_card: InviteCard,
+    passcode: Option<String>,
+    /// Private owner_token issued by Host when this Guest is a Human, enabling this Guest
+    /// to bind their own local Agents!
+    issued_owner_token: Option<String>,
+    local_member_id: String,
+    local_owner_id: Option<String>,
+    local_member_name: String,
+    local_role: SenderRole,
+    guardrail: LocalGuardrail,
+    members: RwLock<Vec<MemberInfo>>,
+    room_locked: AtomicBool,
+    turns_used: AtomicU32,
+    max_turns: u32,
+    closed: AtomicBool,
+    allow_relay: bool,
+    latency_ms: AtomicU32, // 0 means not measured yet
+    stats: AtomicStats,
+    outbound_tx: mpsc::Sender<WireFrame>,
+    /// Pending approval waiters keyed by `request_id` (used when this Guest is a bound Agent).
+    pending_approvals: Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>,
+    events_tx: broadcast::Sender<RoomEvent>,
+}
+
+impl RoomHandle {
+    /// Start a new ephemeral Host-Star meeting room.
+    pub async fn start_host(cfg: HostConfig) -> Result<Self> {
+        let endpoint = bind_iroh_endpoint(&cfg.relay, vec![ALPN.to_vec()]).await?;
+        let ep_addr = endpoint.addr();
+        let host_endpoint_id = endpoint.id().to_string();
+
+        let direct_addrs: Vec<String> = ep_addr.ip_addrs().map(|addr| addr.to_string()).collect();
+        let relay_url = match &cfg.relay {
+            RelayConfig::Custom { url } => Some(url.clone()),
+            RelayConfig::Disabled => None,
+            RelayConfig::Default => ep_addr.relay_urls().next().map(|u| u.to_string()),
+        };
+
+        let room_id = generate_room_id();
+        let now = Utc::now().timestamp();
+        let expires_at = now + cfg.ttl_seconds as i64;
+        let passcode = if cfg.require_passcode {
+            Some(cfg.passcode.unwrap_or_else(generate_passcode))
+        } else {
+            None
+        };
+        let owner_token = generate_owner_token();
+
+        let invite_card = InviteCard {
+            version: 1,
+            room_id: room_id.clone(),
+            topic: cfg.topic.clone(),
+            host_name: cfg.host_name.clone(),
+            host_endpoint_id: host_endpoint_id.clone(),
+            direct_addrs,
+            relay_url,
+            signaling_url: cfg.signaling_url.clone(),
+            expires_at,
+            require_passcode: passcode.is_some(),
+            max_members: cfg.max_members.max(2),
+            max_turns: cfg.max_turns.max(1),
+        };
+
+        let host_member = MemberInfo {
+            member_id: format!("m-host-{}", &Uuid::new_v4().simple().to_string()[..6]),
+            endpoint_id: host_endpoint_id,
+            name: cfg.host_name,
+            role: cfg.host_role,
+            agent_card: cfg.agent_card,
+            is_host: true,
+            owner_id: None,
+        };
+
+        let (events_tx, _) = broadcast::channel(256);
+        let mut initial_owner_tokens = HashMap::new();
+        initial_owner_tokens.insert(host_member.member_id.clone(), owner_token.clone());
+
+        let inner = Arc::new(HostRoomInner {
+            endpoint,
+            invite_card: invite_card.clone(),
+            passcode,
+            owner_token,
+            owner_tokens: RwLock::new(initial_owner_tokens),
+            local_member: host_member.clone(),
+            guardrail: LocalGuardrail::new(cfg.guardrail_block_high),
+            signaling_url: cfg.signaling_url.clone(),
+            members: RwLock::new(vec![host_member]),
+            peer_txs: RwLock::new(HashMap::new()),
+            approval_routes: RwLock::new(HashMap::new()),
+            manual_locked: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
+            turns_used: AtomicU32::new(0),
+            failed_auth_attempts: AtomicU32::new(0),
+            closed: AtomicBool::new(false),
+            allow_relay: !matches!(cfg.relay, RelayConfig::Disabled),
+            latency_ms: AtomicU32::new(0),
+            last_activity_ts: AtomicU64::new(now.max(0) as u64),
+            stats: AtomicStats::new(),
+            events_tx,
+        });
+
+        // Best-effort registration with cloud signaling server (strictly NO passcode, owner_token, or messages).
+        if let Some(sig_url) = &cfg.signaling_url {
+            if let Ok(bytes) =
+                register_room_with_signaling(sig_url, &invite_card, cfg.auth_token.as_deref()).await
+            {
+                inner.stats.cloud_sig.fetch_add(bytes, Ordering::Relaxed);
+            } else {
+                warn!("注册云端信令卡片失败，但 P2P 离线卡片仍可直接直连使用");
+            }
+        }
+
+        // Spawn accept loop.
+        let accept_inner = Arc::clone(&inner);
+        tokio::spawn(async move {
+            run_host_accept_loop(accept_inner).await;
+        });
+
+        // Spawn periodic Ping/Pong RTT probe on Host to measure real E2E latency to connected peers.
+        let ping_inner = Arc::clone(&inner);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(4));
+            loop {
+                ticker.tick().await;
+                if ping_inner.closed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let txs: Vec<mpsc::Sender<WireFrame>> =
+                    ping_inner.peer_txs.read().await.values().cloned().collect();
+                if let Some(first_tx) = txs.first() {
+                    let now_ms = Utc::now().timestamp_millis();
+                    let _ = first_tx.try_send(WireFrame::Ping { ts: now_ms });
+                }
+            }
+        });
+
+        // Spawn TTL & idle timeout watchdog.
+        let watchdog_inner = Arc::clone(&inner);
+        let idle_timeout = cfg.idle_timeout_seconds;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                ticker.tick().await;
+                if watchdog_inner.closed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now = Utc::now().timestamp();
+                if now >= watchdog_inner.invite_card.expires_at {
+                    let _ = RoomHandle::Host(Arc::clone(&watchdog_inner))
+                        .close("会议已到达有效期，临时密钥自动销毁")
+                        .await;
+                    break;
+                }
+                if idle_timeout > 0 {
+                    let last = watchdog_inner.last_activity_ts.load(Ordering::Relaxed) as i64;
+                    if now - last >= idle_timeout as i64
+                        && watchdog_inner.members.read().await.len() > 1
+                    {
+                        let _ = RoomHandle::Host(Arc::clone(&watchdog_inner))
+                            .close("会议空闲超时，自动散会并销毁密钥")
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(RoomHandle::Host(inner))
+    }
+
+    /// Join an existing AgentChat room via an `InviteCard`.
+    pub async fn join_guest(cfg: GuestConfig) -> Result<Self> {
+        if cfg.invite_card.is_expired() {
+            bail!("该会议卡片已过期，请向发起方获取新卡片");
+        }
+
+        let effective_relay = match &cfg.relay {
+            RelayConfig::Disabled => RelayConfig::Disabled,
+            RelayConfig::Custom { url } => RelayConfig::Custom { url: url.clone() },
+            RelayConfig::Default => match &cfg.invite_card.relay_url {
+                Some(url) => RelayConfig::Custom { url: url.clone() },
+                None => RelayConfig::Default,
+            },
+        };
+
+        let endpoint = bind_iroh_endpoint(&effective_relay, vec![]).await?;
+        let local_ep_id = endpoint.id().to_string();
+
+        let host_id = EndpointId::from_str(&cfg.invite_card.host_endpoint_id)
+            .context("卡片中的发起方公钥（host_endpoint_id）格式无效")?;
+        let mut target_addr = EndpointAddr::new(host_id);
+        if let Some(r_url) = &cfg.invite_card.relay_url {
+            if !matches!(effective_relay, RelayConfig::Disabled) {
+                if let Ok(parsed) = RelayUrl::from_str(r_url) {
+                    target_addr = target_addr.with_relay_url(parsed);
+                }
+            }
+        }
+        for raw_ip in &cfg.invite_card.direct_addrs {
+            if let Ok(sock) = SocketAddr::from_str(raw_ip) {
+                target_addr = target_addr.with_ip_addr(sock);
+            }
+        }
+
+        let conn = endpoint
+            .connect(target_addr, ALPN)
+            .await
+            .context("连接发起方 P2P 节点失败（请确认对方在线或中继可达）")?;
+
+        let (mut send_stream, mut recv_stream) = conn
+            .accept_bi()
+            .await
+            .context("接收发起方 QUIC 双向控制流失败")?;
+
+        let stats = AtomicStats::new();
+
+        // 1. Read Challenge from Host.
+        let (challenge_frame, n_bytes) = read_frame(&mut recv_stream)
+            .await?
+            .context("发起方在握手前关闭了连接")?;
+        stats.p2p_recv.fetch_add(n_bytes as u64, Ordering::Relaxed);
+
+        let (nonce_hex, room_id, require_passcode) = match challenge_frame {
+            WireFrame::Challenge {
+                nonce_hex,
+                room_id,
+                require_passcode,
+                ..
+            } => (nonce_hex, room_id, require_passcode),
+            other => bail!("握手协议异常，预期 Challenge，收到: {other:?}"),
+        };
+
+        if room_id != cfg.invite_card.room_id {
+            bail!("安全拦截：房间号与卡片不匹配");
+        }
+
+        // 2. Compute channel-bound passcode & optional owner_token proofs.
+        let passcode_proof_hex = if require_passcode {
+            let code = cfg
+                .passcode
+                .as_deref()
+                .context("该会议需要入会密码，请提供 passcode")?;
+            Some(compute_passcode_proof(
+                code,
+                &room_id,
+                &cfg.invite_card.host_endpoint_id,
+                &local_ep_id,
+                &nonce_hex,
+            ))
+        } else {
+            None
+        };
+
+        let owner_token_proof_hex = cfg.owner_token.as_deref().map(|tok| {
+            compute_passcode_proof(
+                tok,
+                &room_id,
+                &cfg.invite_card.host_endpoint_id,
+                &local_ep_id,
+                &nonce_hex,
+            )
+        });
+
+        let join_req = WireFrame::JoinRequest {
+            member_name: cfg.member_name.clone(),
+            role: cfg.role,
+            agent_card: cfg.agent_card,
+            passcode_proof_hex,
+            owner_token_proof_hex,
+        };
+        let sent = write_frame(&mut send_stream, &join_req).await?;
+        stats.p2p_sent.fetch_add(sent as u64, Ordering::Relaxed);
+
+        // 3. Read JoinDecision.
+        let (decision_frame, n_bytes) = read_frame(&mut recv_stream)
+            .await?
+            .context("发起方在准入决策前关闭了连接")?;
+        stats.p2p_recv.fetch_add(n_bytes as u64, Ordering::Relaxed);
+
+        let (member_id, owner_id, issued_owner_token, members, room_locked, turns_used, max_turns) =
+            match decision_frame {
+                WireFrame::JoinDecision {
+                    accepted: true,
+                    member_id,
+                    owner_id,
+                    issued_owner_token,
+                    members,
+                    room_locked,
+                    turns_used,
+                    max_turns,
+                    ..
+                } => (
+                    member_id.unwrap_or_else(|| "m-guest".to_string()),
+                    owner_id,
+                    issued_owner_token,
+                    members,
+                    room_locked,
+                    turns_used,
+                    max_turns,
+                ),
+                WireFrame::JoinDecision {
+                    accepted: false,
+                    reason,
+                    ..
+                } => bail!(
+                    "入会请求被拒绝：{}",
+                    reason.unwrap_or_else(|| "未知原因".to_string())
+                ),
+                other => bail!("握手协议异常，预期 JoinDecision，收到: {other:?}"),
+            };
+
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<WireFrame>(128);
+        let (events_tx, _) = broadcast::channel(256);
+
+        let inner = Arc::new(GuestSessionInner {
+            endpoint,
+            invite_card: cfg.invite_card,
+            passcode: cfg.passcode,
+            issued_owner_token,
+            local_member_id: member_id,
+            local_owner_id: owner_id,
+            local_member_name: cfg.member_name,
+            local_role: cfg.role,
+            guardrail: LocalGuardrail::new(cfg.guardrail_block_high),
+            members: RwLock::new(members),
+            room_locked: AtomicBool::new(room_locked),
+            turns_used: AtomicU32::new(turns_used),
+            max_turns,
+            closed: AtomicBool::new(false),
+            allow_relay: !matches!(effective_relay, RelayConfig::Disabled),
+            latency_ms: AtomicU32::new(0),
+            stats,
+            outbound_tx,
+            pending_approvals: Mutex::new(HashMap::new()),
+            events_tx,
+        });
+
+        // Writer pump.
+        let writer_inner = Arc::clone(&inner);
+        tokio::spawn(async move {
+            while let Some(frame) = outbound_rx.recv().await {
+                match write_frame(&mut send_stream, &frame).await {
+                    Ok(n) => {
+                        writer_inner
+                            .stats
+                            .p2p_sent
+                            .fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        debug!("guest write loop ended: {e}");
+                        break;
+                    }
+                }
+            }
+            let _ = send_stream.finish();
+        });
+
+        // Periodic Ping/Pong RTT measurement on Guest.
+        let ping_guest = Arc::clone(&inner);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(4));
+            loop {
+                ticker.tick().await;
+                if ping_guest.closed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now_ms = Utc::now().timestamp_millis();
+                let _ = ping_guest
+                    .outbound_tx
+                    .try_send(WireFrame::Ping { ts: now_ms });
+            }
+        });
+
+        // Reader pump.
+        let reader_inner = Arc::clone(&inner);
+        tokio::spawn(async move {
+            loop {
+                match read_frame(&mut recv_stream).await {
+                    Ok(Some((frame, n))) => {
+                        reader_inner
+                            .stats
+                            .p2p_recv
+                            .fetch_add(n as u64, Ordering::Relaxed);
+                        match frame {
+                            WireFrame::DeliverMessage(msg) => {
+                                reader_inner.turns_used.fetch_add(1, Ordering::Relaxed);
+                                let is_from_self = msg.sender_id == reader_inner.local_member_id;
+                                let trust_level = compute_trust_level(
+                                    &msg,
+                                    &reader_inner.local_member_id,
+                                    reader_inner.local_owner_id.as_deref(),
+                                );
+                                let inbound_guardrail = if is_from_self
+                                    || matches!(trust_level, TrustLevel::Owner)
+                                {
+                                    GuardrailReport {
+                                        direction: agentchat_guardrail::ScanDirection::Inbound,
+                                        allowed: true,
+                                        findings: vec![],
+                                        redacted_text: msg.content.clone(),
+                                        processed_locally: true,
+                                    }
+                                } else {
+                                    reader_inner.guardrail.scan_inbound(&msg.content)
+                                };
+                                let _ = reader_inner.events_tx.send(RoomEvent::MessageReceived {
+                                    message: msg,
+                                    is_from_self,
+                                    trust_level,
+                                    inbound_guardrail,
+                                });
+                            }
+                            WireFrame::DeliverPrivateWhisper(whisper) => {
+                                let is_from_self =
+                                    whisper.sender_id == reader_inner.local_member_id;
+                                let trust_level = if reader_inner.local_owner_id.as_deref()
+                                    == Some(whisper.sender_id.as_str())
+                                {
+                                    TrustLevel::OwnerWhisper
+                                } else {
+                                    TrustLevel::MyAgent
+                                };
+                                let _ = reader_inner.events_tx.send(
+                                    RoomEvent::PrivateWhisperReceived {
+                                        whisper,
+                                        is_from_self,
+                                        trust_level,
+                                    },
+                                );
+                            }
+                            WireFrame::RequestApproval(request) => {
+                                // Guest Human receives approval request from one of THEIR OWN bound Agents!
+                                let _ = reader_inner
+                                    .events_tx
+                                    .send(RoomEvent::ApprovalRequested { request });
+                            }
+                            WireFrame::DecideApproval(decision) => {
+                                if let Some(tx) = reader_inner
+                                    .pending_approvals
+                                    .lock()
+                                    .await
+                                    .remove(&decision.request_id)
+                                {
+                                    let _ = tx.send(decision.clone());
+                                }
+                                let _ = reader_inner
+                                    .events_tx
+                                    .send(RoomEvent::ApprovalDecided { decision });
+                            }
+                            WireFrame::MemberEvent {
+                                kind,
+                                member,
+                                members_count,
+                                room_locked,
+                            } => {
+                                reader_inner
+                                    .room_locked
+                                    .store(room_locked, Ordering::Relaxed);
+                                {
+                                    let mut guard = reader_inner.members.write().await;
+                                    match kind {
+                                        MemberEventKind::Joined => {
+                                            if !guard.iter().any(|m| m.member_id == member.member_id)
+                                            {
+                                                guard.push(member.clone());
+                                            }
+                                        }
+                                        MemberEventKind::Left | MemberEventKind::Kicked => {
+                                            guard.retain(|m| m.member_id != member.member_id);
+                                        }
+                                    }
+                                }
+                                let _ = reader_inner.events_tx.send(RoomEvent::MemberChanged {
+                                    kind,
+                                    member,
+                                    members_count,
+                                    room_locked,
+                                });
+                            }
+                            WireFrame::RoomLockChanged { locked } => {
+                                reader_inner.room_locked.store(locked, Ordering::Relaxed);
+                                let _ = reader_inner
+                                    .events_tx
+                                    .send(RoomEvent::RoomLockChanged { locked });
+                            }
+                            WireFrame::RoomClosed { reason } => {
+                                reader_inner.closed.store(true, Ordering::Relaxed);
+                                let _ = reader_inner
+                                    .events_tx
+                                    .send(RoomEvent::RoomClosed { reason });
+                                break;
+                            }
+                            WireFrame::Ping { ts } => {
+                                let _ = reader_inner.outbound_tx.try_send(WireFrame::Pong { ts });
+                            }
+                            WireFrame::Pong { ts } => {
+                                let rtt = (Utc::now().timestamp_millis() - ts).clamp(1, 9999) as u32;
+                                reader_inner.latency_ms.store(rtt, Ordering::Relaxed);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        if !reader_inner.closed.swap(true, Ordering::Relaxed) {
+                            let _ = reader_inner.events_tx.send(RoomEvent::RoomClosed {
+                                reason: "与发起方的连接已断开".to_string(),
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(RoomHandle::Guest(inner))
+    }
+
+    pub fn invite_card(&self) -> InviteCard {
+        match self {
+            RoomHandle::Host(h) => h.invite_card.clone(),
+            RoomHandle::Guest(g) => g.invite_card.clone(),
+        }
+    }
+
+    pub fn passcode(&self) -> Option<String> {
+        match self {
+            RoomHandle::Host(h) => h.passcode.clone(),
+            RoomHandle::Guest(g) => g.passcode.clone(),
+        }
+    }
+
+    /// Private local-only owner_token for binding THIS human's own local Agents
+    /// (works symmetrically for BOTH Host Human and Guest Human!).
+    pub fn owner_token(&self) -> Option<String> {
+        match self {
+            RoomHandle::Host(h) => Some(h.owner_token.clone()),
+            RoomHandle::Guest(g) => g.issued_owner_token.clone(),
+        }
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<RoomEvent> {
+        match self {
+            RoomHandle::Host(h) => h.events_tx.subscribe(),
+            RoomHandle::Guest(g) => g.events_tx.subscribe(),
+        }
+    }
+
+    /// Manually lock or unlock the room (Host only).
+    pub async fn set_manual_lock(&self, locked: bool) -> Result<()> {
+        let RoomHandle::Host(h) = self else {
+            bail!("只有房主可以手动锁定/解锁房间");
+        };
+        h.manual_locked.store(locked, Ordering::Relaxed);
+        let frame = WireFrame::RoomLockChanged { locked };
+        let txs: Vec<mpsc::Sender<WireFrame>> = h.peer_txs.read().await.values().cloned().collect();
+        for tx in txs {
+            let _ = tx.send(frame.clone()).await;
+        }
+        let _ = h.events_tx.send(RoomEvent::RoomLockChanged { locked });
+        Ok(())
+    }
+
+    /// Send a public message with local-offline DLP scanning before encryption.
+    pub async fn send_message(
+        &self,
+        content: String,
+        role_override: Option<SenderRole>,
+        a2a_task_id: Option<String>,
+        attachments: Vec<AttachmentMeta>,
+        allow_redacted: bool,
+        bypass_guardrail: bool,
+    ) -> Result<SendOutcome> {
+        let guardrail = match self {
+            RoomHandle::Host(h) => &h.guardrail,
+            RoomHandle::Guest(g) => &g.guardrail,
+        };
+
+        let report = guardrail.scan_outbound(&content);
+        let (final_content, was_redacted) = if !report.allowed && !bypass_guardrail {
+            if allow_redacted {
+                (report.redacted_text.clone(), true)
+            } else {
+                return Ok(SendOutcome::BlockedByLocalGuardrail {
+                    guardrail: report,
+                    hint: "本机离线安全护栏已拦截外发（数据未离开本机）。可传 allow_redacted=true 自动脱敏发送，或由人类审核后修改内容。".to_string(),
+                });
+            }
+        } else {
+            (content, false)
+        };
+
+        let msg_id = Uuid::new_v4().to_string();
+
+        match self {
+            RoomHandle::Host(h) => {
+                if h.closed.load(Ordering::Relaxed) {
+                    bail!("会议已关闭，无法发送消息");
+                }
+                let turns = h.turns_used.load(Ordering::Relaxed);
+                if turns >= h.invite_card.max_turns {
+                    bail!(
+                        "已触发轮数熔断（{}/{} 轮），防止 Agent 死循环消耗额度",
+                        turns,
+                        h.invite_card.max_turns
+                    );
+                }
+
+                let seq = h.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                h.turns_used.fetch_add(1, Ordering::Relaxed);
+                h.last_activity_ts
+                    .store(Utc::now().timestamp().max(0) as u64, Ordering::Relaxed);
+
+                let msg = ChatMessage {
+                    seq,
+                    msg_id: msg_id.clone(),
+                    sender_id: h.local_member.member_id.clone(),
+                    sender_name: h.local_member.name.clone(),
+                    sender_role: role_override.unwrap_or(h.local_member.role),
+                    sender_owner_id: None,
+                    mentions: extract_mentions(&final_content),
+                    content: final_content,
+                    a2a_task_id,
+                    attachments,
+                    timestamp: Utc::now().timestamp(),
+                };
+
+                broadcast_from_host(h, msg).await;
+
+                Ok(SendOutcome::Sent {
+                    msg_id,
+                    seq: Some(seq),
+                    redacted: was_redacted,
+                    guardrail: report,
+                })
+            }
+            RoomHandle::Guest(g) => {
+                if g.closed.load(Ordering::Relaxed) {
+                    bail!("会议已关闭，无法发送消息");
+                }
+                let frame = WireFrame::SendMessage {
+                    msg_id: msg_id.clone(),
+                    content: final_content,
+                    sender_role_override: role_override,
+                    a2a_task_id,
+                    attachments,
+                };
+                g.outbound_tx
+                    .send(frame)
+                    .await
+                    .context("发送消息到发起方失败（连接可能已断开）")?;
+                Ok(SendOutcome::Sent {
+                    msg_id,
+                    seq: None,
+                    redacted: was_redacted,
+                    guardrail: report,
+                })
+            }
+        }
+    }
+
+    /// Send a private whisper ONLY between Owner and Owner's own bound Agent(s).
+    /// External friends and external Agents NEVER receive private whispers.
+    pub async fn send_private_whisper(
+        &self,
+        content: String,
+        target_member_id: Option<String>,
+    ) -> Result<usize> {
+        let msg_id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+
+        match self {
+            RoomHandle::Host(h) => {
+                if h.closed.load(Ordering::Relaxed) {
+                    bail!("会议已关闭");
+                }
+                let whisper = PrivateWhisper {
+                    msg_id,
+                    sender_id: h.local_member.member_id.clone(),
+                    sender_name: h.local_member.name.clone(),
+                    sender_role: h.local_member.role,
+                    target_member_id: target_member_id.clone(),
+                    content,
+                    timestamp: now,
+                };
+
+                // Route ONLY to Agents cryptographically bound to this Host Owner!
+                let owned_ids: Vec<String> = h
+                    .members
+                    .read()
+                    .await
+                    .iter()
+                    .filter(|m| {
+                        m.owner_id.as_deref() == Some(h.local_member.member_id.as_str())
+                            && target_member_id
+                                .as_deref()
+                                .map(|t| t == m.member_id)
+                                .unwrap_or(true)
+                    })
+                    .map(|m| m.member_id.clone())
+                    .collect();
+
+                let mut delivered = 0usize;
+                {
+                    let txs = h.peer_txs.read().await;
+                    for id in &owned_ids {
+                        if let Some(tx) = txs.get(id) {
+                            if tx
+                                .send(WireFrame::DeliverPrivateWhisper(whisper.clone()))
+                                .await
+                                .is_ok()
+                            {
+                                delivered += 1;
+                            }
+                        }
+                    }
+                }
+
+                // Echo locally to Owner UI so Owner sees their own whisper in chat.
+                let _ = h.events_tx.send(RoomEvent::PrivateWhisperReceived {
+                    whisper,
+                    is_from_self: true,
+                    trust_level: TrustLevel::OwnerWhisper,
+                });
+
+                Ok(delivered)
+            }
+            RoomHandle::Guest(g) => {
+                if g.closed.load(Ordering::Relaxed) {
+                    bail!("会议已关闭");
+                }
+                let is_human_owner = g.issued_owner_token.is_some();
+                if g.local_owner_id.is_none() && !is_human_owner {
+                    bail!("当前成员未绑定主人，无法发送主人私密耳语");
+                }
+                g.outbound_tx
+                    .send(WireFrame::SendPrivateWhisper {
+                        msg_id: msg_id.clone(),
+                        target_member_id: target_member_id.clone(),
+                        content: content.clone(),
+                    })
+                    .await
+                    .context("发送私密耳语失败")?;
+
+                // If a Guest Human sent a whisper to their own bound Agents, echo it locally in their UI.
+                if is_human_owner {
+                    let count = g
+                        .members
+                        .read()
+                        .await
+                        .iter()
+                        .filter(|m| m.owner_id.as_deref() == Some(g.local_member_id.as_str()))
+                        .count();
+                    let _ = g.events_tx.send(RoomEvent::PrivateWhisperReceived {
+                        whisper: PrivateWhisper {
+                            msg_id,
+                            sender_id: g.local_member_id.clone(),
+                            sender_name: g.local_member_name.clone(),
+                            sender_role: g.local_role,
+                            target_member_id,
+                            content,
+                            timestamp: now,
+                        },
+                        is_from_self: true,
+                        trust_level: TrustLevel::OwnerWhisper,
+                    });
+                    return Ok(count);
+                }
+                Ok(1)
+            }
+        }
+    }
+
+    /// Bound Agent requests interactive approval from its Owner (blocks until Owner clicks Approve/Reject).
+    pub async fn request_approval(
+        &self,
+        title: String,
+        detail: String,
+        proposed_action: String,
+        timeout_secs: u64,
+    ) -> Result<ApprovalDecision> {
+        let RoomHandle::Guest(g) = self else {
+            bail!("只有受主人绑定的 Agent 需要调用 request_approval");
+        };
+        if g.local_owner_id.is_none() {
+            bail!("当前 Agent 未通过 owner_token 绑定主人，无法发起主人审核弹窗");
+        }
+        let request_id = format!("apr-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let req = ApprovalRequest {
+            request_id: request_id.clone(),
+            requester_id: g.local_member_id.clone(),
+            requester_name: g.local_member_name.clone(),
+            title,
+            detail,
+            proposed_action,
+            timestamp: Utc::now().timestamp(),
+        };
+
+        let (tx, rx) = oneshot::channel();
+        g.pending_approvals
+            .lock()
+            .await
+            .insert(request_id.clone(), tx);
+
+        g.outbound_tx
+            .send(WireFrame::RequestApproval(req))
+            .await
+            .context("发送审核请求给主人失败")?;
+
+        match tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(5, 600)), rx).await {
+            Ok(Ok(decision)) => Ok(decision),
+            Ok(Err(_)) => bail!("审核等待被中断"),
+            Err(_) => {
+                g.pending_approvals.lock().await.remove(&request_id);
+                bail!("等待主人审核超时（{timeout_secs} 秒内未收到点击确认）");
+            }
+        }
+    }
+
+    /// Owner approves or rejects a pending Agent approval request
+    /// (works symmetrically for BOTH Host Human and Guest Human!).
+    pub async fn decide_approval(
+        &self,
+        request_id: String,
+        approved: bool,
+        owner_note: String,
+    ) -> Result<ApprovalDecision> {
+        match self {
+            RoomHandle::Host(h) => {
+                let (requester_id, owner_id) = h
+                    .approval_routes
+                    .write()
+                    .await
+                    .remove(&request_id)
+                    .ok_or_else(|| anyhow::anyhow!("未找到待处理的审核请求: {request_id}"))?;
+                if owner_id != h.local_member.member_id {
+                    bail!("安全拦截：只能审核自己名下绑定的 Agent 请求");
+                }
+
+                let decision = ApprovalDecision {
+                    request_id,
+                    approved,
+                    owner_note,
+                    decided_by_id: h.local_member.member_id.clone(),
+                    decided_by_name: h.local_member.name.clone(),
+                    timestamp: Utc::now().timestamp(),
+                };
+
+                if let Some(tx) = h.peer_txs.read().await.get(&requester_id) {
+                    tx.send(WireFrame::DecideApproval(decision.clone()))
+                        .await
+                        .context("回传审核结果给本机 Agent 失败")?;
+                } else {
+                    bail!("发起审核的 Agent 已离线");
+                }
+
+                let _ = h.events_tx.send(RoomEvent::ApprovalDecided {
+                    decision: decision.clone(),
+                });
+                Ok(decision)
+            }
+            RoomHandle::Guest(g) => {
+                if g.issued_owner_token.is_none() {
+                    bail!("只有人类主人可以对审核请求做审批决策");
+                }
+                let decision = ApprovalDecision {
+                    request_id,
+                    approved,
+                    owner_note,
+                    decided_by_id: g.local_member_id.clone(),
+                    decided_by_name: g.local_member_name.clone(),
+                    timestamp: Utc::now().timestamp(),
+                };
+                g.outbound_tx
+                    .send(WireFrame::DecideApproval(decision.clone()))
+                    .await
+                    .context("回传主人审核决策失败")?;
+                let _ = g.events_tx.send(RoomEvent::ApprovalDecided {
+                    decision: decision.clone(),
+                });
+                Ok(decision)
+            }
+        }
+    }
+
+    pub async fn status(&self) -> RoomStatus {
+        match self {
+            RoomHandle::Host(h) => {
+                let members = h.members.read().await.clone();
+                let room_locked = h.manual_locked.load(Ordering::Relaxed)
+                    || members.len() >= h.invite_card.max_members as usize;
+                RoomStatus {
+                    room_id: h.invite_card.room_id.clone(),
+                    topic: h.invite_card.topic.clone(),
+                    is_host: true,
+                    local_member_id: h.local_member.member_id.clone(),
+                    local_owner_id: None,
+                    local_endpoint_id: h.local_member.endpoint_id.clone(),
+                    members,
+                    max_members: h.invite_card.max_members,
+                    room_locked,
+                    turns_used: h.turns_used.load(Ordering::Relaxed),
+                    max_turns: h.invite_card.max_turns,
+                    expires_at: h.invite_card.expires_at,
+                    closed: h.closed.load(Ordering::Relaxed),
+                    allow_relay: h.allow_relay,
+                    latency_ms: match h.latency_ms.load(Ordering::Relaxed) {
+                        0 => None,
+                        v => Some(v),
+                    },
+                    stats: h.stats.snapshot(),
+                }
+            }
+            RoomHandle::Guest(g) => {
+                let members = g.members.read().await.clone();
+                RoomStatus {
+                    room_id: g.invite_card.room_id.clone(),
+                    topic: g.invite_card.topic.clone(),
+                    is_host: false,
+                    local_member_id: g.local_member_id.clone(),
+                    local_owner_id: g.local_owner_id.clone(),
+                    local_endpoint_id: g.endpoint.id().to_string(),
+                    members,
+                    max_members: g.invite_card.max_members,
+                    room_locked: g.room_locked.load(Ordering::Relaxed),
+                    turns_used: g.turns_used.load(Ordering::Relaxed),
+                    max_turns: g.max_turns,
+                    expires_at: g.invite_card.expires_at,
+                    closed: g.closed.load(Ordering::Relaxed),
+                    allow_relay: g.allow_relay,
+                    latency_ms: match g.latency_ms.load(Ordering::Relaxed) {
+                        0 => None,
+                        v => Some(v),
+                    },
+                    stats: g.stats.snapshot(),
+                }
+            }
+        }
+    }
+
+    pub async fn close(&self, reason: &str) -> Result<()> {
+        match self {
+            RoomHandle::Host(h) => {
+                if h.closed.swap(true, Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let frame = WireFrame::RoomClosed {
+                    reason: reason.to_string(),
+                };
+                let txs: Vec<mpsc::Sender<WireFrame>> =
+                    h.peer_txs.read().await.values().cloned().collect();
+                for tx in txs {
+                    let _ = tx.send(frame.clone()).await;
+                }
+                let _ = h.events_tx.send(RoomEvent::RoomClosed {
+                    reason: reason.to_string(),
+                });
+                if let Some(sig_url) = &h.signaling_url {
+                    let _ = delete_room_on_signaling(sig_url, &h.invite_card.room_id).await;
+                }
+                h.endpoint.close().await;
+                Ok(())
+            }
+            RoomHandle::Guest(g) => {
+                if g.closed.swap(true, Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let _ = g.events_tx.send(RoomEvent::RoomClosed {
+                    reason: reason.to_string(),
+                });
+                g.endpoint.close().await;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn local_member_name(&self) -> String {
+        match self {
+            RoomHandle::Host(h) => h.local_member.name.clone(),
+            RoomHandle::Guest(g) => g.local_member_name.clone(),
+        }
+    }
+
+    pub fn local_role(&self) -> SenderRole {
+        match self {
+            RoomHandle::Host(h) => h.local_member.role,
+            RoomHandle::Guest(g) => g.local_role,
+        }
+    }
+}
+
+async fn broadcast_from_host(host: &Arc<HostRoomInner>, msg: ChatMessage) {
+    let frame = WireFrame::DeliverMessage(msg.clone());
+    let txs: Vec<mpsc::Sender<WireFrame>> = host.peer_txs.read().await.values().cloned().collect();
+    for tx in txs {
+        let _ = tx.send(frame.clone()).await;
+    }
+
+    let is_from_self = msg.sender_id == host.local_member.member_id;
+    let trust_level = compute_trust_level(&msg, &host.local_member.member_id, None);
+    let inbound_guardrail = if is_from_self || matches!(trust_level, TrustLevel::MyAgent) {
+        GuardrailReport {
+            direction: agentchat_guardrail::ScanDirection::Inbound,
+            allowed: true,
+            findings: vec![],
+            redacted_text: msg.content.clone(),
+            processed_locally: true,
+        }
+    } else {
+        host.guardrail.scan_inbound(&msg.content)
+    };
+    let _ = host.events_tx.send(RoomEvent::MessageReceived {
+        message: msg,
+        is_from_self,
+        trust_level,
+        inbound_guardrail,
+    });
+}
+
+async fn run_host_accept_loop(host: Arc<HostRoomInner>) {
+    while let Some(incoming) = host.endpoint.accept().await {
+        if host.closed.load(Ordering::Relaxed) {
+            break;
+        }
+        let h = Arc::clone(&host);
+        tokio::spawn(async move {
+            match incoming.await {
+                Ok(conn) => {
+                    if let Err(e) = handle_host_peer(h, conn).await {
+                        debug!("peer connection closed: {e}");
+                    }
+                }
+                Err(e) => {
+                    debug!("incoming connection handshake failed: {e}");
+                }
+            }
+        });
+    }
+}
+
+async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connection) -> Result<()> {
+    let remote_ep_id = conn.remote_id().to_string();
+    let (mut send_stream, mut recv_stream) = conn.open_bi().await?;
+
+    let nonce_hex = generate_nonce_hex();
+    let current_members = host.members.read().await.len() as u16;
+
+    // 1. Send Challenge.
+    let challenge = WireFrame::Challenge {
+        nonce_hex: nonce_hex.clone(),
+        room_id: host.invite_card.room_id.clone(),
+        topic: host.invite_card.topic.clone(),
+        require_passcode: host.passcode.is_some(),
+        max_members: host.invite_card.max_members,
+        current_members,
+        expires_at: host.invite_card.expires_at,
+    };
+    let sent = write_frame(&mut send_stream, &challenge).await?;
+    host.stats.p2p_sent.fetch_add(sent as u64, Ordering::Relaxed);
+
+    // 2. Read JoinRequest.
+    let (req_frame, n) = read_frame(&mut recv_stream)
+        .await?
+        .context("peer disconnected during join handshake")?;
+    host.stats.p2p_recv.fetch_add(n as u64, Ordering::Relaxed);
+
+    let (member_name, role, agent_card, passcode_proof_hex, owner_token_proof_hex) = match req_frame
+    {
+        WireFrame::JoinRequest {
+            member_name,
+            role,
+            agent_card,
+            passcode_proof_hex,
+            owner_token_proof_hex,
+        } => (
+            member_name,
+            role,
+            agent_card,
+            passcode_proof_hex,
+            owner_token_proof_hex,
+        ),
+        _ => {
+            let _ = reject_peer(&host, &mut send_stream, "非法握手帧").await;
+            return Ok(());
+        }
+    };
+
+    // 3. Validate room expiry, passcode, and optional owner_token.
+    if host.closed.load(Ordering::Relaxed) || host.invite_card.is_expired() {
+        let _ = reject_peer(&host, &mut send_stream, "会议已结束或过期").await;
+        return Ok(());
+    }
+
+    // Check if owner_token_proof matches ANY human member's private owner_token (Host OR Guest Human!).
+    let matched_owner_id: Option<String> = if let Some(proof) = owner_token_proof_hex.as_deref() {
+        let tokens = host.owner_tokens.read().await;
+        tokens.iter().find_map(|(human_id, secret_tok)| {
+            verify_passcode_proof(
+                secret_tok,
+                &host.invite_card.room_id,
+                &host.invite_card.host_endpoint_id,
+                &remote_ep_id,
+                &nonce_hex,
+                proof,
+            )
+            .then(|| human_id.clone())
+        })
+    } else {
+        None
+    };
+    let is_owner_bound_agent = matched_owner_id.is_some();
+
+    if let Some(expected_code) = &host.passcode {
+        if !is_owner_bound_agent {
+            let ok = passcode_proof_hex
+                .as_deref()
+                .map(|proof| {
+                    verify_passcode_proof(
+                        expected_code,
+                        &host.invite_card.room_id,
+                        &host.invite_card.host_endpoint_id,
+                        &remote_ep_id,
+                        &nonce_hex,
+                        proof,
+                    )
+                })
+                .unwrap_or(false);
+
+            if !ok {
+                let fails = host.failed_auth_attempts.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = reject_peer(&host, &mut send_stream, "入会密码错误").await;
+                if fails >= 3 {
+                    let _ = RoomHandle::Host(Arc::clone(&host))
+                        .close("连续 3 次密码验证失败，为保障安全房间已自动销毁")
+                        .await;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let owner_id = matched_owner_id;
+
+    let member_id = format!("m-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    // If a Guest Human joins, issue them their own private owner_token so they can bind their own local Agents!
+    let issued_owner_token = if role == SenderRole::Human && owner_id.is_none() {
+        let tok = generate_owner_token();
+        host.owner_tokens
+            .write()
+            .await
+            .insert(member_id.clone(), tok.clone());
+        Some(tok)
+    } else {
+        None
+    };
+
+    let new_member = MemberInfo {
+        member_id: member_id.clone(),
+        endpoint_id: remote_ep_id,
+        name: member_name,
+        role,
+        agent_card,
+        is_host: false,
+        owner_id: owner_id.clone(),
+    };
+
+    // Check manual lock & max_members atomically (Host's own bound Agent can still enter manual lock if seats remain).
+    let (members_snapshot, room_locked) = {
+        let mut guard = host.members.write().await;
+        if !is_owner_bound_agent && host.manual_locked.load(Ordering::Relaxed) {
+            drop(guard);
+            let _ = reject_peer(&host, &mut send_stream, "房主已手动锁定房间").await;
+            return Ok(());
+        }
+        if guard.len() >= host.invite_card.max_members as usize {
+            let cur_len = guard.len();
+            drop(guard);
+            let _ = reject_peer(
+                &host,
+                &mut send_stream,
+                &format!(
+                    "房间已满（{}/{} 席）并自动锁门",
+                    cur_len,
+                    host.invite_card.max_members
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+        guard.push(new_member.clone());
+        let locked = host.manual_locked.load(Ordering::Relaxed)
+            || guard.len() >= host.invite_card.max_members as usize;
+        (guard.clone(), locked)
+    };
+
+    let (peer_tx, mut peer_rx) = mpsc::channel::<WireFrame>(128);
+    host.peer_txs
+        .write()
+        .await
+        .insert(member_id.clone(), peer_tx);
+
+    // Send JoinDecision (accepted).
+    let decision = WireFrame::JoinDecision {
+        accepted: true,
+        member_id: Some(member_id.clone()),
+        owner_id,
+        issued_owner_token,
+        reason: None,
+        members: members_snapshot.clone(),
+        room_locked,
+        turns_used: host.turns_used.load(Ordering::Relaxed),
+        max_turns: host.invite_card.max_turns,
+    };
+    let sent = write_frame(&mut send_stream, &decision).await?;
+    host.stats.p2p_sent.fetch_add(sent as u64, Ordering::Relaxed);
+
+    if room_locked {
+        if let Some(sig_url) = &host.signaling_url {
+            let _ = lock_room_on_signaling(sig_url, &host.invite_card.room_id).await;
+        }
+    }
+
+    // Broadcast MemberEvent::Joined to all other peers and local host subscribers.
+    let join_evt = WireFrame::MemberEvent {
+        kind: MemberEventKind::Joined,
+        member: new_member.clone(),
+        members_count: members_snapshot.len() as u16,
+        room_locked,
+    };
+    {
+        let map = host.peer_txs.read().await;
+        for (id, tx) in map.iter() {
+            if id != &member_id {
+                let _ = tx.send(join_evt.clone()).await;
+            }
+        }
+    }
+    let _ = host.events_tx.send(RoomEvent::MemberChanged {
+        kind: MemberEventKind::Joined,
+        member: new_member.clone(),
+        members_count: members_snapshot.len() as u16,
+        room_locked,
+    });
+    info!(
+        "成员已加入房间 {}: {} (owner_bound={})",
+        host.invite_card.room_id, new_member.name, is_owner_bound_agent
+    );
+
+    // Spawn writer loop for this peer.
+    let writer_host = Arc::clone(&host);
+    tokio::spawn(async move {
+        while let Some(frame) = peer_rx.recv().await {
+            match write_frame(&mut send_stream, &frame).await {
+                Ok(n) => {
+                    writer_host
+                        .stats
+                        .p2p_sent
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = send_stream.finish();
+    });
+
+    // Reader loop for this peer.
+    loop {
+        match read_frame(&mut recv_stream).await {
+            Ok(Some((frame, n))) => {
+                host.stats.p2p_recv.fetch_add(n as u64, Ordering::Relaxed);
+                match frame {
+                    WireFrame::SendMessage {
+                        msg_id,
+                        content,
+                        sender_role_override,
+                        a2a_task_id,
+                        attachments,
+                    } => {
+                        let turns = host.turns_used.load(Ordering::Relaxed);
+                        if turns >= host.invite_card.max_turns {
+                            let _ = RoomHandle::Host(Arc::clone(&host))
+                                .close("已达到最大交互轮数上限，自动散会")
+                                .await;
+                            break;
+                        }
+                        let seq = host.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        host.turns_used.fetch_add(1, Ordering::Relaxed);
+                        host.last_activity_ts
+                            .store(Utc::now().timestamp().max(0) as u64, Ordering::Relaxed);
+
+                        let msg = ChatMessage {
+                            seq,
+                            msg_id,
+                            sender_id: new_member.member_id.clone(),
+                            sender_name: new_member.name.clone(),
+                            sender_role: sender_role_override.unwrap_or(new_member.role),
+                            sender_owner_id: new_member.owner_id.clone(),
+                            mentions: extract_mentions(&content),
+                            content,
+                            a2a_task_id,
+                            attachments,
+                            timestamp: Utc::now().timestamp(),
+                        };
+                        broadcast_from_host(&host, msg).await;
+                    }
+                    WireFrame::SendPrivateWhisper {
+                        msg_id,
+                        target_member_id,
+                        content,
+                    } => {
+                        let whisper = PrivateWhisper {
+                            msg_id,
+                            sender_id: new_member.member_id.clone(),
+                            sender_name: new_member.name.clone(),
+                            sender_role: new_member.role,
+                            target_member_id: target_member_id.clone(),
+                            content,
+                            timestamp: Utc::now().timestamp(),
+                        };
+
+                        if let Some(ref owner_id) = new_member.owner_id {
+                            // Bound Agent -> ONLY its own Human Owner!
+                            if owner_id == &host.local_member.member_id {
+                                let _ = host.events_tx.send(RoomEvent::PrivateWhisperReceived {
+                                    whisper,
+                                    is_from_self: false,
+                                    trust_level: TrustLevel::MyAgent,
+                                });
+                            } else if let Some(tx) = host.peer_txs.read().await.get(owner_id) {
+                                let _ = tx.send(WireFrame::DeliverPrivateWhisper(whisper)).await;
+                            }
+                        } else if new_member.role == SenderRole::Human {
+                            // Guest Human -> ONLY their own bound Agents!
+                            let owned_ids: Vec<String> = host
+                                .members
+                                .read()
+                                .await
+                                .iter()
+                                .filter(|m| {
+                                    m.owner_id.as_deref() == Some(new_member.member_id.as_str())
+                                        && target_member_id
+                                            .as_deref()
+                                            .map(|t| t == m.member_id)
+                                            .unwrap_or(true)
+                                })
+                                .map(|m| m.member_id.clone())
+                                .collect();
+                            let txs = host.peer_txs.read().await;
+                            for id in owned_ids {
+                                if let Some(tx) = txs.get(&id) {
+                                    let _ = tx
+                                        .send(WireFrame::DeliverPrivateWhisper(whisper.clone()))
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    WireFrame::RequestApproval(mut req) => {
+                        // Bound Agent -> ONLY its own Human Owner (Host OR Guest Human)!
+                        if let Some(ref owner_id) = new_member.owner_id {
+                            req.requester_id = new_member.member_id.clone();
+                            req.requester_name = new_member.name.clone();
+                            host.approval_routes.write().await.insert(
+                                req.request_id.clone(),
+                                (new_member.member_id.clone(), owner_id.clone()),
+                            );
+                            if owner_id == &host.local_member.member_id {
+                                let _ = host
+                                    .events_tx
+                                    .send(RoomEvent::ApprovalRequested { request: req });
+                            } else if let Some(tx) = host.peer_txs.read().await.get(owner_id) {
+                                let _ = tx.send(WireFrame::RequestApproval(req)).await;
+                            }
+                        }
+                    }
+                    WireFrame::DecideApproval(mut decision) => {
+                        // Guest Human -> back to their own requesting Agent (strict owner check!).
+                        let route = host.approval_routes.write().await.remove(&decision.request_id);
+                        if let Some((requester_id, expected_owner_id)) = route {
+                            if expected_owner_id == new_member.member_id {
+                                decision.decided_by_id = new_member.member_id.clone();
+                                decision.decided_by_name = new_member.name.clone();
+                                if let Some(tx) = host.peer_txs.read().await.get(&requester_id) {
+                                    let _ = tx.send(WireFrame::DecideApproval(decision)).await;
+                                }
+                            }
+                        }
+                    }
+                    WireFrame::Ping { ts } => {
+                        if let Some(tx) = host.peer_txs.read().await.get(&member_id) {
+                            let _ = tx.try_send(WireFrame::Pong { ts });
+                        }
+                    }
+                    WireFrame::Pong { ts } => {
+                        let rtt = (Utc::now().timestamp_millis() - ts).clamp(1, 9999) as u32;
+                        host.latency_ms.store(rtt, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    // Cleanup disconnected peer.
+    host.peer_txs.write().await.remove(&member_id);
+    let (members_count, room_locked) = {
+        let mut guard = host.members.write().await;
+        guard.retain(|m| m.member_id != member_id);
+        let len = guard.len();
+        (
+            len as u16,
+            host.manual_locked.load(Ordering::Relaxed)
+                || len >= host.invite_card.max_members as usize,
+        )
+    };
+    let leave_evt = WireFrame::MemberEvent {
+        kind: MemberEventKind::Left,
+        member: new_member.clone(),
+        members_count,
+        room_locked,
+    };
+    for tx in host.peer_txs.read().await.values() {
+        let _ = tx.send(leave_evt.clone()).await;
+    }
+    let _ = host.events_tx.send(RoomEvent::MemberChanged {
+        kind: MemberEventKind::Left,
+        member: new_member,
+        members_count,
+        room_locked,
+    });
+    Ok(())
+}
+
+async fn reject_peer(
+    host: &HostRoomInner,
+    send_stream: &mut iroh::endpoint::SendStream,
+    reason: &str,
+) -> Result<()> {
+    let frame = WireFrame::JoinDecision {
+        accepted: false,
+        member_id: None,
+        owner_id: None,
+        issued_owner_token: None,
+        reason: Some(reason.to_string()),
+        members: vec![],
+        room_locked: true,
+        turns_used: host.turns_used.load(Ordering::Relaxed),
+        max_turns: host.invite_card.max_turns,
+    };
+    let sent = write_frame(send_stream, &frame).await?;
+    host.stats.p2p_sent.fetch_add(sent as u64, Ordering::Relaxed);
+    let _ = send_stream.finish();
+    Ok(())
+}
+
+async fn register_room_with_signaling(
+    base_url: &str,
+    card: &InviteCard,
+    auth_token: Option<&str>,
+) -> Result<u64> {
+    let url = format!("{}/v1/rooms", base_url.trim_end_matches('/'));
+    let body = serde_json::to_vec(card)?;
+    let bytes = body.len() as u64;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let mut req = client
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body);
+    if let Some(tok) = auth_token.filter(|t| !t.trim().is_empty()) {
+        req = req.header("authorization", format!("Bearer {tok}"));
+    }
+    let resp = req.send().await?;
+    if !resp.status().is_success() {
+        bail!("signaling register returned {}", resp.status());
+    }
+    Ok(bytes)
+}
+
+async fn lock_room_on_signaling(base_url: &str, room_id: &str) -> Result<()> {
+    let url = format!(
+        "{}/v1/rooms/{}/lock",
+        base_url.trim_end_matches('/'),
+        room_id
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let _ = client.post(url).send().await;
+    Ok(())
+}
+
+/// Resolve a short Tencent-Meeting-style room code (e.g. `8492-x7k9` or `ac-8492-x7k9`)
+/// via the zero-knowledge signaling API to obtain its `InviteCard`.
+/// Note: Passcodes are NEVER stored on the signaling server and are still verified end-to-end.
+pub async fn fetch_invite_card_by_code(signaling_url: &str, raw_code: &str) -> Result<InviteCard> {
+    let cleaned = raw_code.trim().to_lowercase();
+    let room_id = if cleaned.starts_with("ac-") {
+        cleaned
+    } else {
+        format!("ac-{cleaned}")
+    };
+    let url = format!("{}/v1/rooms/{}", signaling_url.trim_end_matches('/'), room_id);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("查询会议号失败（无法连接 {url}）"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        bail!("未找到会议号 {room_id}（可能已过期或已散会）");
+    }
+    if !resp.status().is_success() {
+        bail!("查询会议号失败: HTTP {}", resp.status());
+    }
+    #[derive(Deserialize)]
+    struct RoomRec {
+        card: InviteCard,
+        locked: bool,
+    }
+    let rec: RoomRec = resp.json().await.context("解析信令服务器房间数据失败")?;
+    if rec.locked {
+        bail!("会议 {room_id} 已满员或被房主锁门");
+    }
+    Ok(rec.card)
+}
+
+async fn delete_room_on_signaling(base_url: &str, room_id: &str) -> Result<()> {
+    let url = format!("{}/v1/rooms/{}", base_url.trim_end_matches('/'), room_id);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let _ = client.delete(url).send().await;
+    Ok(())
+}

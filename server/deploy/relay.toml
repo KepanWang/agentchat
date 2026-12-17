@@ -1,0 +1,5 @@
+# iroh-relay 配置文件（配合 Caddy 终止 HTTPS，并开放 UDP 3478 STUN 打洞辅助端口）
+enable_relay = true
+http_bind_addr = "0.0.0.0:3340"
+enable_quic_addr_discovery = true
+quic_bind_addr = "0.0.0.0:3478"

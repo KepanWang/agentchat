@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agentchat-protocol",
+    "crates/agentchat-guardrail",
+    "crates/agentchat-transport",
+    "crates/agentchat-discovery",
+    "crates/agentchat-cli",
+    "server/signaling",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "6.0"
+hex = "0.4"
+hmac = "0.12"
+iroh = "1.0"
+rand = "0.9"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tokio = { version = "1.44", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+uuid = { version = "1.16", features = ["v4", "serde"] }

@@ -20,7 +20,7 @@
 - [ ] `website/index.html`：
   - Hero 区域主下载按钮 `/downloads/AgentChat_<VER>_aarch64.dmg`
   - macOS 下载卡片规格版本号 `v<VER> (aarch64-apple-darwin)` 与文件名 `AgentChat_<VER>_aarch64.dmg`
-  - Windows / CLI 下载卡片版本号与链接（保持指向 `https://github.com/KepanWang/agentchat/releases/latest`）
+  - Windows 下载卡片版本号 `v<VER> (x86_64-pc-windows-msvc)` 与安装包链接 `/downloads/AgentChat_<VER>_x64-setup.exe`（开源 CLI 按钮指向 `https://github.com/KepanWang/agentchat/releases/latest`）
   - 底部安装步骤中英双语的 `.dmg` 文件名（`perm_r_1` 中文/英文以及静态 HTML）
 - [ ] `website/skill/agentchat.md`：若 MCP 参数或接入流程变更，同步更新
 - [ ] 上传至线上网站目录 `/var/www/agentchat/index.html` 与 `/var/www/agentchat/skill/agentchat.md`
@@ -48,7 +48,11 @@
 
 ## 5. 开源仓库与多平台 CLI Release
 - [ ] 确认 `git status` 不包含闭源目录（`desktop/`、`website/`、`dist-releases/`）与敏感信息
-- [ ] 同步更新桌面端展示与反馈仓库 `KepanWang/agentchat-desktop` 中 `README.md` / `README.zh-CN.md` 的下载版本号（`AgentChat_<VER>_aarch64.dmg`）
+- [ ] 触发 Windows 桌面端私有云端编译并上传安装包：
+  - 运行 `./desktop/scripts/trigger-windows-build.sh v<VER>` 触发私有仓库 Windows NSIS 编译（自动内置 `agentchat.exe`）
+  - 下载产物至 `dist-releases/AgentChat_<VER>_x64-setup.exe`，确认 `strings` 隐私审计为 `0`
+  - 上传至线上下载目录 `/var/www/agentchat/downloads/AgentChat_<VER>_x64-setup.exe` 并更新软链接 `AgentChat_latest_x64-setup.exe`
+- [ ] 同步更新桌面端展示与反馈仓库 `KepanWang/agentchat-desktop` 中 `README.md` / `README.zh-CN.md` 的 macOS 与 Windows 下载版本号
 - [ ] 推送开源变更并打 Tag 触发 GitHub Actions 编译 Windows / Linux / macOS CLI：
   ```bash
   git push origin main

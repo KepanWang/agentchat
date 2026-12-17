@@ -213,6 +213,8 @@ pub enum WireFrame {
     },
     /// Host -> All room lock status update.
     RoomLockChanged { locked: bool },
+    /// Host -> All room expiry extension (e.g. Host registered/logged in mid-meeting).
+    RoomExtended { new_expires_at: i64 },
     /// Host -> All room teardown notification.
     RoomClosed { reason: String },
     /// Keepalive.

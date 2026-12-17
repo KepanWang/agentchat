@@ -579,6 +579,7 @@ fn evaluate_wake(
             }
             None
         }
+        RoomEvent::RoomExtended { .. } => None,
     }
 }
 

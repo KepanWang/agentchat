@@ -274,6 +274,7 @@ async fn main() -> Result<()> {
         .route("/v1/rooms", post(create_room))
         .route("/v1/rooms/{room_id}", get(get_room).delete(delete_room))
         .route("/v1/rooms/{room_id}/lock", post(lock_room))
+        .route("/v1/rooms/{room_id}/extend", post(extend_room))
         .route("/v1/admin/stats", get(admin_stats))
         .route("/m/{room_id}", get(meeting_card_page))
         .with_state(state);
@@ -638,6 +639,60 @@ async fn lock_room(State(state): State<AppState>, Path(room_id): Path<String>) -
     (
         StatusCode::NOT_FOUND,
         Json(serde_json::json!({ "error": "room not found" })),
+    )
+        .into_response()
+}
+
+/// Upgrade an existing active room's expiry when the anonymous Host registers/logs in mid-meeting.
+async fn extend_room(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+) -> impl IntoResponse {
+    let Some(user) = state.user_from_headers(&headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "需要登录账号才可延长会议时长" })),
+        )
+            .into_response();
+    };
+    let max_ttl = if user.tier == "pro" {
+        PRO_USER_MAX_TTL_SECS
+    } else {
+        FREE_USER_MAX_TTL_SECS
+    };
+    let now = Utc::now().timestamp();
+    let mut rooms = state.rooms.write().await;
+    let Some(rec) = rooms.get_mut(&room_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "room not found or expired" })),
+        )
+            .into_response();
+    };
+    if rec.card.expires_at <= now {
+        return (
+            StatusCode::GONE,
+            Json(serde_json::json!({ "error": "room already expired" })),
+        )
+            .into_response();
+    }
+    let target_expires_at = rec.created_at + max_ttl;
+    let prev = rec.card.expires_at;
+    if target_expires_at > rec.card.expires_at {
+        rec.card.expires_at = target_expires_at;
+        rec.owner_tier = user.tier.clone();
+    }
+    let effective = rec.card.expires_at;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "extended": effective > prev,
+            "room_id": room_id,
+            "tier": rec.owner_tier,
+            "expires_at": effective,
+            "added_secs": (effective - prev).max(0),
+        })),
     )
         .into_response()
 }

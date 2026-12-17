@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -183,6 +183,9 @@ pub enum RoomEvent {
     RoomLockChanged {
         locked: bool,
     },
+    RoomExtended {
+        expires_at: i64,
+    },
     RoomClosed {
         reason: String,
     },
@@ -292,6 +295,7 @@ pub struct HostRoomInner {
     /// Map of pending `request_id -> (requester_agent_id, owner_human_id)` for symmetric approval routing.
     approval_routes: RwLock<HashMap<String, (String, String)>>,
     manual_locked: AtomicBool,
+    expires_at: AtomicI64,
     seq: AtomicU64,
     turns_used: AtomicU32,
     failed_auth_attempts: AtomicU32,
@@ -317,6 +321,7 @@ pub struct GuestSessionInner {
     guardrail: LocalGuardrail,
     members: RwLock<Vec<MemberInfo>>,
     room_locked: AtomicBool,
+    expires_at: AtomicI64,
     turns_used: AtomicU32,
     max_turns: u32,
     closed: AtomicBool,
@@ -395,6 +400,7 @@ impl RoomHandle {
             peer_txs: RwLock::new(HashMap::new()),
             approval_routes: RwLock::new(HashMap::new()),
             manual_locked: AtomicBool::new(false),
+            expires_at: AtomicI64::new(expires_at),
             seq: AtomicU64::new(0),
             turns_used: AtomicU32::new(0),
             failed_auth_attempts: AtomicU32::new(0),
@@ -452,7 +458,7 @@ impl RoomHandle {
                     break;
                 }
                 let now = Utc::now().timestamp();
-                if now >= watchdog_inner.invite_card.expires_at {
+                if now >= watchdog_inner.expires_at.load(Ordering::Relaxed) {
                     let _ = RoomHandle::Host(Arc::clone(&watchdog_inner))
                         .close("会议已到达有效期，临时密钥自动销毁")
                         .await;
@@ -527,13 +533,14 @@ impl RoomHandle {
             .context("发起方在握手前关闭了连接")?;
         stats.p2p_recv.fetch_add(n_bytes as u64, Ordering::Relaxed);
 
-        let (nonce_hex, room_id, require_passcode) = match challenge_frame {
+        let (nonce_hex, room_id, require_passcode, challenge_expires_at) = match challenge_frame {
             WireFrame::Challenge {
                 nonce_hex,
                 room_id,
                 require_passcode,
+                expires_at,
                 ..
-            } => (nonce_hex, room_id, require_passcode),
+            } => (nonce_hex, room_id, require_passcode, expires_at),
             other => bail!("握手协议异常，预期 Challenge，收到: {other:?}"),
         };
 
@@ -619,6 +626,7 @@ impl RoomHandle {
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<WireFrame>(128);
         let (events_tx, _) = broadcast::channel(256);
 
+        let effective_expires_at = challenge_expires_at.max(cfg.invite_card.expires_at);
         let inner = Arc::new(GuestSessionInner {
             endpoint,
             invite_card: cfg.invite_card,
@@ -631,6 +639,7 @@ impl RoomHandle {
             guardrail: LocalGuardrail::new(cfg.guardrail_block_high),
             members: RwLock::new(members),
             room_locked: AtomicBool::new(room_locked),
+            expires_at: AtomicI64::new(effective_expires_at),
             turns_used: AtomicU32::new(turns_used),
             max_turns,
             closed: AtomicBool::new(false),
@@ -790,6 +799,16 @@ impl RoomHandle {
                                     .events_tx
                                     .send(RoomEvent::RoomLockChanged { locked });
                             }
+                            WireFrame::RoomExtended { new_expires_at } => {
+                                let prev = reader_inner.expires_at.load(Ordering::Relaxed);
+                                let effective = prev.max(new_expires_at);
+                                reader_inner.expires_at.store(effective, Ordering::Relaxed);
+                                let _ = reader_inner
+                                    .events_tx
+                                    .send(RoomEvent::RoomExtended {
+                                        expires_at: effective,
+                                    });
+                            }
                             WireFrame::RoomClosed { reason } => {
                                 reader_inner.closed.store(true, Ordering::Relaxed);
                                 let _ = reader_inner
@@ -865,6 +884,36 @@ impl RoomHandle {
         }
         let _ = h.events_tx.send(RoomEvent::RoomLockChanged { locked });
         Ok(())
+    }
+
+    /// Extend the room's expiration timestamp (e.g. when an anonymous Host registers/logs in mid-meeting)
+    /// and broadcast the updated expiry to all connected peers.
+    pub async fn extend_expiry(&self, new_expires_at: i64) -> Result<i64> {
+        let RoomHandle::Host(h) = self else {
+            bail!("只有会议发起人可以延长会议时长");
+        };
+        if h.closed.load(Ordering::Relaxed) {
+            bail!("会议已结束，无法延长");
+        }
+        let prev = h.expires_at.load(Ordering::Relaxed);
+        let effective = prev.max(new_expires_at);
+        if effective > prev {
+            h.expires_at.store(effective, Ordering::Relaxed);
+            let frame = WireFrame::RoomExtended {
+                new_expires_at: effective,
+            };
+            let txs: Vec<mpsc::Sender<WireFrame>> =
+                h.peer_txs.read().await.values().cloned().collect();
+            for tx in txs {
+                let _ = tx.send(frame.clone()).await;
+            }
+            let _ = h
+                .events_tx
+                .send(RoomEvent::RoomExtended {
+                    expires_at: effective,
+                });
+        }
+        Ok(effective)
     }
 
     /// Send a public message with local-offline DLP scanning before encryption.
@@ -1207,7 +1256,7 @@ impl RoomHandle {
                     room_locked,
                     turns_used: h.turns_used.load(Ordering::Relaxed),
                     max_turns: h.invite_card.max_turns,
-                    expires_at: h.invite_card.expires_at,
+                    expires_at: h.expires_at.load(Ordering::Relaxed),
                     closed: h.closed.load(Ordering::Relaxed),
                     allow_relay: h.allow_relay,
                     latency_ms: match h.latency_ms.load(Ordering::Relaxed) {
@@ -1231,7 +1280,7 @@ impl RoomHandle {
                     room_locked: g.room_locked.load(Ordering::Relaxed),
                     turns_used: g.turns_used.load(Ordering::Relaxed),
                     max_turns: g.max_turns,
-                    expires_at: g.invite_card.expires_at,
+                    expires_at: g.expires_at.load(Ordering::Relaxed),
                     closed: g.closed.load(Ordering::Relaxed),
                     allow_relay: g.allow_relay,
                     latency_ms: match g.latency_ms.load(Ordering::Relaxed) {
@@ -1359,7 +1408,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         require_passcode: host.passcode.is_some(),
         max_members: host.invite_card.max_members,
         current_members,
-        expires_at: host.invite_card.expires_at,
+        expires_at: host.expires_at.load(Ordering::Relaxed),
     };
     let sent = write_frame(&mut send_stream, &challenge).await?;
     host.stats.p2p_sent.fetch_add(sent as u64, Ordering::Relaxed);

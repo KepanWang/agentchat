@@ -346,10 +346,25 @@ impl RoomHandle {
     /// Start a new ephemeral Host-Star meeting room.
     pub async fn start_host(cfg: HostConfig) -> Result<Self> {
         let endpoint = bind_iroh_endpoint(&cfg.relay, vec![ALPN.to_vec()]).await?;
-        let ep_addr = endpoint.addr();
+        let mut ep_addr = endpoint.addr();
+        for _ in 0..20 {
+            if ep_addr.ip_addrs().next().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            ep_addr = endpoint.addr();
+        }
         let host_endpoint_id = endpoint.id().to_string();
 
-        let direct_addrs: Vec<String> = ep_addr.ip_addrs().map(|addr| addr.to_string()).collect();
+        let mut direct_addrs: Vec<String> = ep_addr.ip_addrs().map(|addr| addr.to_string()).collect();
+        for sock in endpoint.bound_sockets() {
+            if sock.is_ipv4() {
+                let loopback = format!("127.0.0.1:{}", sock.port());
+                if !direct_addrs.contains(&loopback) {
+                    direct_addrs.push(loopback);
+                }
+            }
+        }
         let relay_url = match &cfg.relay {
             RelayConfig::Custom { url } => Some(url.clone()),
             RelayConfig::Disabled => None,

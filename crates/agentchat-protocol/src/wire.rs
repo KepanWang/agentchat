@@ -41,6 +41,10 @@ pub struct AgentCardSummary {
 }
 
 /// Active member in a Host-Star meeting room.
+fn default_listening() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemberInfo {
     pub member_id: String,
@@ -52,6 +56,9 @@ pub struct MemberInfo {
     /// If set, this Agent is cryptographically bound to the human member with this `member_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_id: Option<String>,
+    /// Whether this member (especially an MCP Agent) is actively listening (`meeting_wait`) vs paused/idle.
+    #[serde(default = "default_listening")]
+    pub listening: bool,
 }
 
 /// Optional metadata for sandboxed file attachments exchanged inside a room.
@@ -215,6 +222,10 @@ pub enum WireFrame {
     RoomLockChanged { locked: bool },
     /// Host -> All room expiry extension (e.g. Host registered/logged in mid-meeting).
     RoomExtended { new_expires_at: i64 },
+    /// Client -> Host active listening status update (MCP `meeting_wait` active vs paused/idle).
+    UpdatePresence { listening: bool },
+    /// Host -> All broadcast of a member's listening status change.
+    MemberPresenceChanged { member_id: String, listening: bool },
     /// Host -> All room teardown notification.
     RoomClosed { reason: String },
     /// Keepalive.

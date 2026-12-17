@@ -100,6 +100,7 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
                 RoomEvent::RoomExtended { expires_at } => {
                     println!("\n⏱️ 会议有效期已延长（新到期时间戳: {expires_at}）");
                 }
+                RoomEvent::MemberPresenceChanged { .. } => {}
                 RoomEvent::RoomClosed { reason } => {
                     println!("\n🛑 会议已结束：{reason}");
                     break;

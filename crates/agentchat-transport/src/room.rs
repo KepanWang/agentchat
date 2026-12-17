@@ -186,6 +186,10 @@ pub enum RoomEvent {
     RoomExtended {
         expires_at: i64,
     },
+    MemberPresenceChanged {
+        member_id: String,
+        listening: bool,
+    },
     RoomClosed {
         reason: String,
     },
@@ -381,6 +385,7 @@ impl RoomHandle {
             agent_card: cfg.agent_card,
             is_host: true,
             owner_id: None,
+            listening: true,
         };
 
         let (events_tx, _) = broadcast::channel(256);
@@ -809,6 +814,25 @@ impl RoomHandle {
                                         expires_at: effective,
                                     });
                             }
+                            WireFrame::MemberPresenceChanged {
+                                member_id,
+                                listening,
+                            } => {
+                                {
+                                    let mut guard = reader_inner.members.write().await;
+                                    if let Some(m) =
+                                        guard.iter_mut().find(|m| m.member_id == member_id)
+                                    {
+                                        m.listening = listening;
+                                    }
+                                }
+                                let _ = reader_inner.events_tx.send(
+                                    RoomEvent::MemberPresenceChanged {
+                                        member_id,
+                                        listening,
+                                    },
+                                );
+                            }
                             WireFrame::RoomClosed { reason } => {
                                 reader_inner.closed.store(true, Ordering::Relaxed);
                                 let _ = reader_inner
@@ -914,6 +938,42 @@ impl RoomHandle {
                 });
         }
         Ok(effective)
+    }
+
+    /// Report whether this member (e.g. an MCP Agent) is actively listening (`meeting_wait`) vs paused/idle.
+    pub async fn set_listening(&self, listening: bool) {
+        match self {
+            RoomHandle::Host(h) => {
+                let member_id = h.local_member.member_id.clone();
+                {
+                    let mut guard = h.members.write().await;
+                    if let Some(m) = guard.iter_mut().find(|m| m.member_id == member_id) {
+                        if m.listening == listening {
+                            return;
+                        }
+                        m.listening = listening;
+                    }
+                }
+                let frame = WireFrame::MemberPresenceChanged {
+                    member_id: member_id.clone(),
+                    listening,
+                };
+                let txs: Vec<mpsc::Sender<WireFrame>> =
+                    h.peer_txs.read().await.values().cloned().collect();
+                for tx in txs {
+                    let _ = tx.send(frame.clone()).await;
+                }
+                let _ = h.events_tx.send(RoomEvent::MemberPresenceChanged {
+                    member_id,
+                    listening,
+                });
+            }
+            RoomHandle::Guest(g) => {
+                let _ = g
+                    .outbound_tx
+                    .try_send(WireFrame::UpdatePresence { listening });
+            }
+        }
     }
 
     /// Send a public message with local-offline DLP scanning before encryption.
@@ -1517,6 +1577,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         agent_card,
         is_host: false,
         owner_id: owner_id.clone(),
+        listening: true,
     };
 
     // Check manual lock & max_members atomically (Host's own bound Agent can still enter manual lock if seats remain).
@@ -1739,6 +1800,34 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                                     let _ = tx.send(WireFrame::DecideApproval(decision)).await;
                                 }
                             }
+                        }
+                    }
+                    WireFrame::UpdatePresence { listening } => {
+                        let changed = {
+                            let mut guard = host.members.write().await;
+                            if let Some(m) = guard.iter_mut().find(|m| m.member_id == member_id) {
+                                if m.listening != listening {
+                                    m.listening = listening;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            let evt = WireFrame::MemberPresenceChanged {
+                                member_id: member_id.clone(),
+                                listening,
+                            };
+                            for tx in host.peer_txs.read().await.values() {
+                                let _ = tx.send(evt.clone()).await;
+                            }
+                            let _ = host.events_tx.send(RoomEvent::MemberPresenceChanged {
+                                member_id: member_id.clone(),
+                                listening,
+                            });
                         }
                     }
                     WireFrame::Ping { ts } => {

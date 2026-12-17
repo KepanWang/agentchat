@@ -452,15 +452,25 @@ fn collect_jsonl_files(dir: &Path, depth_left: usize, out: &mut Vec<(PathBuf, i6
     }
 }
 
-/// One-click pull a discovered local Bot/Agent into an active AgentChat room,
-/// optionally scoped to a specific project folder or resuming an existing session!
-pub fn launch_local_bot(
+/// Prepared OS command for launching a local bot with streamed stdout/stderr progress.
+#[derive(Debug, Clone)]
+pub struct PreparedBotCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub envs: Vec<(String, String)>,
+    pub summary_line: String,
+    pub start_message: String,
+}
+
+/// Prepare the exact command, args, cwd, and env vars to launch a discovered local Agent/BOT.
+pub fn prepare_bot_launch_command(
     bot: &DiscoveredBot,
     owner_prompt: &str,
     topic: &str,
     agentchat_bin: &str,
     opts: LaunchOptions<'_>,
-) -> Result<String> {
+) -> Result<PreparedBotCommand> {
     let bin = bot
         .binary_path
         .as_deref()
@@ -493,72 +503,100 @@ pub fn launch_local_bot(
             } else {
                 owner_prompt.to_string()
             };
-            let out = Command::new(bin)
-                .args([
-                    "orchestration",
-                    "send",
-                    "--to",
-                    &to_addr,
-                    "--type",
-                    "handoff",
-                    "--subject",
-                    &subject,
-                    "--body",
-                    &body,
-                ])
-                .stdin(Stdio::null())
-                .output()
-                .with_context(|| format!("调用 orca 唤醒 {} 失败", bot.display_name))?;
-
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                bail!("Orca 唤醒失败: {} {}", err.trim(), stdout.trim());
-            }
-            Ok(format!(
-                "已通过 Orca 直接唤醒「{}」，等待其自动加入会议并绑定为你的专属 Agent...",
-                bot.display_name
-            ))
+            Ok(PreparedBotCommand {
+                program: bin.to_string(),
+                args: vec![
+                    "orchestration".to_string(),
+                    "send".to_string(),
+                    "--to".to_string(),
+                    to_addr.clone(),
+                    "--type".to_string(),
+                    "handoff".to_string(),
+                    "--subject".to_string(),
+                    subject,
+                    "--body".to_string(),
+                    body,
+                ],
+                cwd: None,
+                envs: vec![],
+                summary_line: format!("{bin} orchestration send --to {to_addr} --type handoff"),
+                start_message: format!(
+                    "正在通过 Orca 唤醒「{}」，等待其自动加入会议...",
+                    bot.display_name
+                ),
+            })
         }
         LaunchKind::CodexExec => {
-            let mut cmd = Command::new(bin);
-            if let Some(sid) = valid_session_id {
-                cmd.args(["exec", "resume", sid, owner_prompt]);
-                if let Some(dir) = valid_project_dir {
-                    cmd.current_dir(dir);
-                }
-            } else if let Some(dir) = valid_project_dir {
-                cmd.args(["exec", "-C", dir, owner_prompt]);
-            } else {
-                cmd.args(["exec", owner_prompt]);
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+            let mut mcp_args = vec!["\"mcp\"".to_string()];
             if let Some(r) = opts.relay_url {
-                cmd.env("AGENTCHAT_RELAY_URL", r);
+                mcp_args.push("\"--relay\"".to_string());
+                mcp_args.push(serde_json::to_string(r).unwrap_or_else(|_| format!("\"{r}\"")));
             }
             if let Some(s) = opts.signaling_url {
-                cmd.env("AGENTCHAT_SIGNALING_URL", s);
+                mcp_args.push("\"--signaling\"".to_string());
+                mcp_args.push(serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")));
             }
-            cmd.spawn().context("后台启动 `codex exec` 失败")?;
-            if let Some(sid) = valid_session_id {
-                Ok(format!(
-                    "已唤醒已有 Codex 会话（{}...）并拉入会议，等待其自动加入...",
+            let cmd_toml = serde_json::to_string(agentchat_bin)
+                .unwrap_or_else(|_| format!("\"{agentchat_bin}\""));
+            let mcp_cmd_cfg = format!("mcp_servers.agentchat.command={cmd_toml}");
+            let mcp_args_cfg = format!("mcp_servers.agentchat.args=[{}]", mcp_args.join(","));
+
+            let mut args = vec![
+                "exec".to_string(),
+                "-c".to_string(),
+                mcp_cmd_cfg,
+                "-c".to_string(),
+                mcp_args_cfg,
+                "--skip-git-repo-check".to_string(),
+            ];
+            let mut cwd = None;
+            let start_message = if let Some(sid) = valid_session_id {
+                args.push("resume".to_string());
+                args.push(sid.to_string());
+                args.push(owner_prompt.to_string());
+                cwd = valid_project_dir.map(str::to_string);
+                format!(
+                    "正在唤醒已有 Codex 会话（{}...）并自动注入 agentchat MCP...",
                     &sid[..sid.len().min(8)]
-                ))
+                )
             } else if let Some(dir) = valid_project_dir {
-                Ok(format!(
-                    "已在项目目录「{}」下拉起 Codex 会话，等待其自动加入会议...",
+                args.push("-C".to_string());
+                args.push(dir.to_string());
+                args.push(owner_prompt.to_string());
+                format!(
+                    "正在项目「{}」下拉起 Codex 并自动注入 agentchat MCP...",
                     Path::new(dir)
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or(dir)
-                ))
+                )
             } else {
-                Ok("已在后台拉起新的 Codex 会话，等待其自动加入会议并绑定为你的专属 Agent..."
-                    .to_string())
+                args.push(owner_prompt.to_string());
+                "正在后台拉起 Codex 会话并自动注入 agentchat MCP...".to_string()
+            };
+
+            let mut envs = vec![];
+            if let Some(r) = opts.relay_url {
+                envs.push(("AGENTCHAT_RELAY_URL".to_string(), r.to_string()));
             }
+            if let Some(s) = opts.signaling_url {
+                envs.push(("AGENTCHAT_SIGNALING_URL".to_string(), s.to_string()));
+            }
+            let summary_line = if let Some(sid) = valid_session_id {
+                format!("{bin} exec -c mcp_servers.agentchat... resume {sid}")
+            } else if let Some(dir) = valid_project_dir {
+                format!("{bin} exec -c mcp_servers.agentchat... -C {dir}")
+            } else {
+                format!("{bin} exec -c mcp_servers.agentchat...")
+            };
+            Ok(PreparedBotCommand {
+                program: bin.to_string(),
+                args,
+                cwd,
+                envs,
+                summary_line,
+                start_message,
+            })
         }
         LaunchKind::ClaudeCode => {
             let mut mcp_args = vec!["mcp".to_string()];
@@ -580,63 +618,61 @@ pub fn launch_local_bot(
             })
             .to_string();
 
-            let mut cmd = Command::new(bin);
-            cmd.args([
-                "-p",
-                owner_prompt,
-                "--mcp-config",
-                &mcp_cfg,
-                "--allowedTools",
-                "mcp__agentchat__*",
-            ]);
-            if let Some(dir) = valid_project_dir {
-                cmd.current_dir(dir);
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("后台启动 Claude Code 失败")?;
-            Ok(if let Some(dir) = valid_project_dir {
-                format!(
-                    "已在项目「{}」下拉起 Claude Code（自动注入 agentchat MCP），等待其自动入会...",
-                    Path::new(dir)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(dir)
-                )
-            } else {
-                "已在后台拉起新的 Claude Code 会话（自动注入 agentchat MCP），等待其自动入会..."
-                    .to_string()
+            Ok(PreparedBotCommand {
+                program: bin.to_string(),
+                args: vec![
+                    "-p".to_string(),
+                    owner_prompt.to_string(),
+                    "--mcp-config".to_string(),
+                    mcp_cfg,
+                    "--allowedTools".to_string(),
+                    "mcp__agentchat__*".to_string(),
+                ],
+                cwd: valid_project_dir.map(str::to_string),
+                envs: vec![],
+                summary_line: format!("{bin} -p <prompt> --mcp-config <agentchat>"),
+                start_message: if let Some(dir) = valid_project_dir {
+                    format!(
+                        "正在项目「{}」下拉起 Claude Code（自动注入 agentchat MCP）...",
+                        Path::new(dir)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(dir)
+                    )
+                } else {
+                    "正在拉起 Claude Code 会话（自动注入 agentchat MCP）...".to_string()
+                },
             })
         }
         LaunchKind::HermesChat => {
-            let mut cmd = Command::new(bin);
-            cmd.arg("chat");
+            let mut args = vec!["chat".to_string()];
             if let Some(dir) = valid_project_dir {
-                cmd.args(["--in", dir]);
+                args.push("--in".to_string());
+                args.push(dir.to_string());
             }
-            cmd.args(["-q", owner_prompt])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+            args.push("-q".to_string());
+            args.push(owner_prompt.to_string());
+
+            let mut envs = vec![];
             if let Some(r) = opts.relay_url {
-                cmd.env("AGENTCHAT_RELAY_URL", r);
+                envs.push(("AGENTCHAT_RELAY_URL".to_string(), r.to_string()));
             }
             if let Some(s) = opts.signaling_url {
-                cmd.env("AGENTCHAT_SIGNALING_URL", s);
+                envs.push(("AGENTCHAT_SIGNALING_URL".to_string(), s.to_string()));
             }
             if let Some(prof) = bot.launch_target.as_deref() {
                 if prof != "default" {
-                    cmd.env("HERMES_PROFILE", prof);
+                    envs.push(("HERMES_PROFILE".to_string(), prof.to_string()));
                 }
             }
-            cmd.spawn()
-                .with_context(|| format!("后台拉起 {} 失败", bot.display_name))?;
-            Ok(format!(
-                "已在后台拉起「{}」，等待其自动加入会议并绑定为你的专属 Agent...",
-                bot.display_name
-            ))
+            Ok(PreparedBotCommand {
+                program: bin.to_string(),
+                args,
+                cwd: None,
+                envs,
+                summary_line: format!("{bin} chat -q <prompt>"),
+                start_message: format!("正在后台拉起「{}」，等待其自动加入会议...", bot.display_name),
+            })
         }
         LaunchKind::ManualCopy => {
             bail!(
@@ -645,6 +681,42 @@ pub fn launch_local_bot(
             )
         }
     }
+}
+
+/// One-click pull a discovered local Bot/Agent into an active AgentChat room,
+/// optionally scoped to a specific project folder or resuming an existing session!
+pub fn launch_local_bot(
+    bot: &DiscoveredBot,
+    owner_prompt: &str,
+    topic: &str,
+    agentchat_bin: &str,
+    opts: LaunchOptions<'_>,
+) -> Result<String> {
+    let prepared = prepare_bot_launch_command(bot, owner_prompt, topic, agentchat_bin, opts)?;
+    let mut cmd = Command::new(&prepared.program);
+    cmd.args(&prepared.args).stdin(Stdio::null());
+    if let Some(dir) = &prepared.cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in &prepared.envs {
+        cmd.env(k, v);
+    }
+    if matches!(bot.launch_kind, LaunchKind::OrcaBot) {
+        let out = cmd
+            .output()
+            .with_context(|| format!("调用 orca 唤醒 {} 失败", bot.display_name))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            bail!("Orca 唤醒失败: {} {}", err.trim(), stdout.trim());
+        }
+    } else {
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("后台拉起 {} 失败", bot.display_name))?;
+    }
+    Ok(prepared.start_message)
 }
 
 /// Produce a standard MCP JSON configuration snippet for pasting into any MCP-compatible tool.

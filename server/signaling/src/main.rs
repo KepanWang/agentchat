@@ -233,6 +233,48 @@ struct LoginReq {
     password: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateProfileReq {
+    display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClientVersionManifest {
+    latest_version: String,
+    min_supported_version: String,
+    release_notes: String,
+    downloads: ClientDownloadLinks,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClientDownloadLinks {
+    macos_arm64: String,
+    windows_x64: String,
+}
+
+impl Default for ClientVersionManifest {
+    fn default() -> Self {
+        Self {
+            latest_version: "0.2.0".to_string(),
+            min_supported_version: "0.2.0".to_string(),
+            release_notes: "修复15分钟误判空闲超时、新增拉入进度终端面板、IM风格@模糊补全、Agent监听状态识别、匿名注册自动续期+50分钟、昵称同步及自动更新检查。".to_string(),
+            downloads: ClientDownloadLinks {
+                macos_arm64: "https://agentchat.panketech.com/downloads/AgentChat_0.2.0_aarch64.dmg".to_string(),
+                windows_x64: "https://github.com/KepanWang/agentchat/releases".to_string(),
+            },
+        }
+    }
+}
+
+fn load_version_manifest() -> ClientVersionManifest {
+    let path = std::env::var("AGENTCHAT_VERSION_FILE")
+        .unwrap_or_else(|_| "/opt/agentchat/version.json".to_string());
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<ClientVersionManifest>(&s).ok())
+        .unwrap_or_default()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -271,6 +313,8 @@ async fn main() -> Result<()> {
         .route("/v1/auth/register", post(auth_register))
         .route("/v1/auth/login", post(auth_login))
         .route("/v1/auth/me", get(auth_me))
+        .route("/v1/auth/profile", post(auth_update_profile))
+        .route("/v1/client/version", get(client_version))
         .route("/v1/rooms", post(create_room))
         .route("/v1/rooms/{room_id}", get(get_room).delete(delete_room))
         .route("/v1/rooms/{room_id}/lock", post(lock_room))
@@ -419,6 +463,47 @@ async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> impl Into
         )
             .into_response(),
     }
+}
+
+async fn auth_update_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateProfileReq>,
+) -> impl IntoResponse {
+    let Some(current) = state.user_from_headers(&headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "未登录或登录已失效" })),
+        )
+            .into_response();
+    };
+    let next_name = req.display_name.trim().to_string();
+    if next_name.is_empty() || next_name.chars().count() > 32 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "昵称长度需在 1~32 个字符之间" })),
+        )
+            .into_response();
+    }
+    let updated_public = {
+        let mut guard = state.auth.write().await;
+        let Some(u) = guard.users_by_email.get_mut(&current.email) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "账号不存在" })),
+            )
+                .into_response();
+        };
+        u.display_name = next_name;
+        u.to_public()
+    };
+    state.persist_auth().await;
+    (StatusCode::OK, Json(serde_json::json!({ "user": updated_public }))).into_response()
+}
+
+async fn client_version() -> impl IntoResponse {
+    let manifest = load_version_manifest();
+    (StatusCode::OK, Json(manifest))
 }
 
 async fn create_room(

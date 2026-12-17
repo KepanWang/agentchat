@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -42,6 +43,7 @@ struct ManagedRoom {
     inbox: Arc<Mutex<VecDeque<RoomEvent>>>,
     missed_context: Arc<Mutex<VecDeque<MissedContextEntry>>>,
     notify: Arc<Notify>,
+    wait_gen: Arc<AtomicU64>,
 }
 
 struct McpState {
@@ -408,11 +410,13 @@ fn spawn_room_inbox(handle: RoomHandle) -> Arc<ManagedRoom> {
         }
     });
 
+    let wait_gen = Arc::new(AtomicU64::new(0));
     Arc::new(ManagedRoom {
         handle,
         inbox,
         missed_context,
         notify,
+        wait_gen,
     })
 }
 
@@ -579,7 +583,7 @@ fn evaluate_wake(
             }
             None
         }
-        RoomEvent::RoomExtended { .. } => None,
+        RoomEvent::RoomExtended { .. } | RoomEvent::MemberPresenceChanged { .. } => None,
     }
 }
 
@@ -891,6 +895,36 @@ async fn tool_meeting_wait(state: Arc<McpState>, args: Value) -> Result<Value> {
 
     let my_name = managed.handle.local_member_name();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+
+    // Mark Agent actively listening while inside `meeting_wait`.
+    // When `meeting_wait` returns, if the Agent does not call `meeting_wait` again within 15s
+    // (e.g. WorkBuddy session stopped listening after a 3-minute timeout), flip status to idle (`listening = false`).
+    let this_gen = managed.wait_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    managed.handle.set_listening(true).await;
+
+    struct ListeningGuard {
+        handle: RoomHandle,
+        wait_gen: Arc<AtomicU64>,
+        epoch: u64,
+    }
+    impl Drop for ListeningGuard {
+        fn drop(&mut self) {
+            let handle = self.handle.clone();
+            let wait_gen = Arc::clone(&self.wait_gen);
+            let expected = self.epoch;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                if wait_gen.load(Ordering::SeqCst) == expected {
+                    handle.set_listening(false).await;
+                }
+            });
+        }
+    }
+    let _listening_guard = ListeningGuard {
+        handle: managed.handle.clone(),
+        wait_gen: Arc::clone(&managed.wait_gen),
+        epoch: this_gen,
+    };
 
     loop {
         // Drain inbox checking whether each event wakes us or gets buffered into missed_context.

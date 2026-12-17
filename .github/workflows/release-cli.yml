@@ -22,7 +22,7 @@ jobs:
             asset: agentchat-cli-macos-arm64.tar.gz
             bin: agentchat
             archive: tar
-          - os: macos-13
+          - os: macos-14
             target: x86_64-apple-darwin
             asset: agentchat-cli-macos-x64.tar.gz
             bin: agentchat
@@ -81,7 +81,7 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Create GitHub Release
+      - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*

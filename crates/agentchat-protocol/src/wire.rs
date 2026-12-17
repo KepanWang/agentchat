@@ -56,9 +56,26 @@ pub struct MemberInfo {
     /// If set, this Agent is cryptographically bound to the human member with this `member_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_id: Option<String>,
+    /// Display name of the verified human owner (e.g. "Alice" -> rendered as "Alice的 Agent").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
     /// Whether this member (especially an MCP Agent) is actively listening (`meeting_wait`) vs paused/idle.
     #[serde(default = "default_listening")]
     pub listening: bool,
+}
+
+impl MemberInfo {
+    /// Human-readable multi-party identity tag ("人" or "<owner>的 Agent").
+    pub fn display_role_tag(&self) -> String {
+        match self.role {
+            SenderRole::Human => "人".to_string(),
+            SenderRole::Agent => match self.owner_name.as_deref() {
+                Some(owner) if !owner.trim().is_empty() => format!("{}的 Agent", owner.trim()),
+                _ => "Agent".to_string(),
+            },
+            SenderRole::System => "系统".to_string(),
+        }
+    }
 }
 
 /// Optional metadata for sandboxed file attachments exchanged inside a room.
@@ -83,6 +100,9 @@ pub struct ChatMessage {
     /// Owner member_id of the sender if sender is a bound Agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_owner_id: Option<String>,
+    /// Owner display name of the sender if sender is a bound Agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_owner_name: Option<String>,
     pub content: String,
     /// Explicit `@Name` mentions for multi-agent turn-taking control.
     #[serde(default)]
@@ -93,6 +113,20 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentMeta>,
     pub timestamp: i64,
+}
+
+impl ChatMessage {
+    /// Human-readable multi-party identity tag ("人" or "<owner>的 Agent").
+    pub fn display_role_tag(&self) -> String {
+        match self.sender_role {
+            SenderRole::Human => "人".to_string(),
+            SenderRole::Agent => match self.sender_owner_name.as_deref() {
+                Some(owner) if !owner.trim().is_empty() => format!("{}的 Agent", owner.trim()),
+                _ => "Agent".to_string(),
+            },
+            SenderRole::System => "系统".to_string(),
+        }
+    }
 }
 
 /// A private owner <-> own-agent whisper (NEVER broadcast to external peers).

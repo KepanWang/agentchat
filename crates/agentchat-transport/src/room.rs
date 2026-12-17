@@ -385,6 +385,7 @@ impl RoomHandle {
             agent_card: cfg.agent_card,
             is_host: true,
             owner_id: None,
+            owner_name: None,
             listening: true,
         };
 
@@ -523,7 +524,7 @@ impl RoomHandle {
         let conn = endpoint
             .connect(target_addr, ALPN)
             .await
-            .context("连接发起方 P2P 节点失败（请确认对方在线或中继可达）")?;
+            .context("连接发起方 P2P 节点失败（请确认房主在线或中继可达）")?;
 
         let (mut send_stream, mut recv_stream) = conn
             .accept_bi()
@@ -1033,6 +1034,7 @@ impl RoomHandle {
                     sender_name: h.local_member.name.clone(),
                     sender_role: role_override.unwrap_or(h.local_member.role),
                     sender_owner_id: None,
+                    sender_owner_name: None,
                     mentions: extract_mentions(&final_content),
                     content: final_content,
                     a2a_task_id,
@@ -1555,6 +1557,15 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
     }
 
     let owner_id = matched_owner_id;
+    let owner_name: Option<String> = if let Some(ref oid) = owner_id {
+        let members = host.members.read().await;
+        members
+            .iter()
+            .find(|m| &m.member_id == oid)
+            .map(|m| m.name.clone())
+    } else {
+        None
+    };
 
     let member_id = format!("m-{}", &Uuid::new_v4().simple().to_string()[..8]);
     // If a Guest Human joins, issue them their own private owner_token so they can bind their own local Agents!
@@ -1577,6 +1588,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         agent_card,
         is_host: false,
         owner_id: owner_id.clone(),
+        owner_name,
         listening: true,
     };
 
@@ -1711,6 +1723,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                             sender_name: new_member.name.clone(),
                             sender_role: sender_role_override.unwrap_or(new_member.role),
                             sender_owner_id: new_member.owner_id.clone(),
+                            sender_owner_name: new_member.owner_name.clone(),
                             mentions: extract_mentions(&content),
                             content,
                             a2a_task_id,

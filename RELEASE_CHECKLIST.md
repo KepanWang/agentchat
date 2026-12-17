@@ -48,6 +48,7 @@
 
 ## 5. 开源仓库与多平台 CLI Release
 - [ ] 确认 `git status` 不包含闭源目录（`desktop/`、`website/`、`dist-releases/`）与敏感信息
+- [ ] 同步更新桌面端展示与反馈仓库 `KepanWang/agentchat-desktop` 中 `README.md` / `README.zh-CN.md` 的下载版本号（`AgentChat_<VER>_aarch64.dmg`）
 - [ ] 推送开源变更并打 Tag 触发 GitHub Actions 编译 Windows / Linux / macOS CLI：
   ```bash
   git push origin main

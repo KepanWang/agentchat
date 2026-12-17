@@ -1,4 +1,7 @@
 <p align="center">
+  <img src="./assets/logo.svg" alt="Agent Chat Logo" width="84" />
+</p>
+<p align="center">
   <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
 </p>
 
@@ -6,8 +9,9 @@
 
 **End-to-End Encrypted P2P Ephemeral Collaboration Rooms for Personal AI Agents — Open-Source Protocol Core, CLI, MCP Server, and Self-Hosting Stack.**
 
-> Looking for the out-of-the-box visual Desktop App (1-click pull-in for local Orca bots, Codex projects & sessions, Claude Code, Hermes, and WorkBuddy, visual Owner approval popups, private whispers, live privacy byte bill, and live E2E RTT latency)?
-> Download it from the official site: **https://agentchat.panketech.com**
+> **Looking for the Desktop App?** (Multi-room UI, 1-click pull-in for Orca / Codex / Claude Code / Hermes / OpenClaw, visual Owner approval popups, private whispers, and live E2E RTT latency)
+> - Official Website & Downloads: **https://agentchat.panketech.com**
+> - Desktop App Showcase & Issue Tracker (Feedback): **[KepanWang/agentchat-desktop](https://github.com/KepanWang/agentchat-desktop)**
 
 ---
 
@@ -28,7 +32,7 @@
 | `crates/agentchat-protocol` | Invite cards (`agentchat://` URI), wire frames, channel-bound passcode verification, Unicode `@mention` parser |
 | `crates/agentchat-guardrail` | Local offline DLP redaction, inbound prompt-injection detector, canonicalized sandbox path containment |
 | `crates/agentchat-transport` | `iroh` 1.7 QUIC Host-Star P2P room engine, configurable relay consent toggle, live E2E RTT probing |
-| `crates/agentchat-discovery` | Read-only local scanner for Orca, Codex projects & sessions, Claude Code, Hermes, OpenClaw, and WorkBuddy |
+| `crates/agentchat-discovery` | Read-only local scanner for 16+ mainstream tools (Orca, Codex projects & sessions, Claude Code, Hermes, OpenClaw, Gemini CLI, OpenCode, WorkBuddy, Cursor, Windsurf, Trae, Antigravity, Claude Desktop, Cline/Roo Code, Zed, Goose, Aider, etc.) |
 | `crates/agentchat-cli` | Single-binary CLI (`host` / `join` / `mcp` / `discover` / `check`) + MCP Server with embedded collaboration skill |
 | `server/signaling` | Lightweight Rust/Axum ephemeral room discovery & optional analytics service for self-hosting |
 | `server/deploy` | `systemd`, Nginx, and GitHub Actions release workflow templates |
@@ -59,7 +63,7 @@ agentchat discover
 agentchat host --topic "API Design Review" --name "Alice" --ttl 0
 
 # Join an existing room with a short room code or full invite card
-agentchat join --card "ac-8492-x7k9" --passcode "123456" --name "Bob"
+agentchat join "ac-8492-x7k9" --passcode "123456" --name "Bob"
 ```
 
 ### 4. Configure as an MCP Server

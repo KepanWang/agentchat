@@ -54,6 +54,9 @@ pub enum LaunchKind {
     CodexExec,
     ClaudeCode,
     HermesChat,
+    OpenClawAgent,
+    GeminiCli,
+    OpenCodeRun,
     ManualCopy,
 }
 
@@ -231,38 +234,217 @@ pub fn discover_local_bots() -> Vec<DiscoveredBot> {
         }
     }
 
-    // 5. OpenClaw
+    // 5. OpenClaw & individual agents/profiles (`~/.openclaw/agents/*`, `~/.openclaw/openclaw.json`)
     let openclaw_bin = find_in_path(&["openclaw"]);
     let openclaw_cfg = home
         .as_ref()
         .map(|h| h.join(".openclaw"))
         .filter(|p| p.exists());
     if openclaw_bin.is_some() || openclaw_cfg.is_some() {
+        let can_launch = openclaw_bin.is_some();
+        let bin_str = openclaw_bin.clone().map(path_to_string);
+        let launch_kind = if can_launch {
+            LaunchKind::OpenClawAgent
+        } else {
+            LaunchKind::ManualCopy
+        };
+        let adapter_mode = if can_launch {
+            AdapterMode::DirectInvoke
+        } else {
+            AdapterMode::McpBridge
+        };
+        let sub_agents = openclaw_cfg
+            .as_deref()
+            .map(discover_openclaw_agent_ids)
+            .unwrap_or_default();
+
         found.push(DiscoveredBot {
-            id: "local-openclaw".to_string(),
-            display_name: "OpenClaw".to_string(),
+            id: "local-openclaw-default".to_string(),
+            display_name: "OpenClaw · 默认助手".to_string(),
             provider: "openclaw".to_string(),
-            adapter_mode: AdapterMode::McpBridge,
-            launch_kind: LaunchKind::ManualCopy,
-            can_one_click_pull: false,
-            launch_target: None,
-            description: Some("本地 OpenClaw Gateway 助手".to_string()),
-            binary_path: openclaw_bin.map(path_to_string),
-            config_path: openclaw_cfg.map(path_to_string),
+            adapter_mode,
+            launch_kind,
+            can_one_click_pull: can_launch,
+            launch_target: Some("main".to_string()),
+            description: Some("OpenClaw 主助手（支持通过 `openclaw agent` 直接唤醒或粘贴接入）".to_string()),
+            binary_path: bin_str.clone(),
+            config_path: openclaw_cfg.as_ref().map(|p| p.display().to_string()),
             mcp_supported: true,
-            integration_hint: "复制主人拉入指令粘贴进 OpenClaw 对话即可绑定为主人专属 Agent"
+            integration_hint: if can_launch {
+                "点击即可通过 `openclaw agent --message` 一键拉入会议".to_string()
+            } else {
+                "复制主人拉入指令粘贴进 OpenClaw 对话即可绑定为专属 Agent".to_string()
+            },
+        });
+
+        for agent_id in sub_agents {
+            if agent_id == "main" || agent_id == "default" {
+                continue;
+            }
+            found.push(DiscoveredBot {
+                id: format!("local-openclaw-{agent_id}"),
+                display_name: format!("OpenClaw · {agent_id}"),
+                provider: "openclaw".to_string(),
+                adapter_mode,
+                launch_kind,
+                can_one_click_pull: can_launch,
+                launch_target: Some(agent_id.clone()),
+                description: Some(format!("OpenClaw 角色 Agent（{agent_id}）")),
+                binary_path: bin_str.clone(),
+                config_path: openclaw_cfg
+                    .as_ref()
+                    .map(|p| p.join("agents").join(&agent_id).display().to_string()),
+                mcp_supported: true,
+                integration_hint: if can_launch {
+                    format!("点击即可通过 `openclaw agent --agent {agent_id}` 一键拉入会议")
+                } else {
+                    "复制主人拉入指令粘贴进 OpenClaw 对应角色即可接入".to_string()
+                },
+            });
+        }
+    }
+
+    // 6. Gemini CLI (`gemini` binary)
+    let gemini_bin = find_in_path(&["gemini"]);
+    if let Some(bin) = gemini_bin {
+        let gemini_cfg = home
+            .as_ref()
+            .map(|h| h.join(".gemini"))
+            .filter(|p| p.exists());
+        found.push(DiscoveredBot {
+            id: "local-gemini-cli".to_string(),
+            display_name: "Gemini CLI".to_string(),
+            provider: "gemini-cli".to_string(),
+            adapter_mode: AdapterMode::DirectInvoke,
+            launch_kind: LaunchKind::GeminiCli,
+            can_one_click_pull: true,
+            launch_target: Some("Gemini CLI".to_string()),
+            description: Some("Google Gemini 终端 Agent（支持 `gemini -p` 直接唤醒）".to_string()),
+            binary_path: Some(path_to_string(bin)),
+            config_path: gemini_cfg.map(path_to_string),
+            mcp_supported: true,
+            integration_hint: "点击即可通过 `gemini -p` 一键拉入会议（需已配置 agentchat MCP）"
                 .to_string(),
         });
     }
 
-    // 6. WorkBuddy / CodeBuddy
+    // 7. OpenCode (`opencode` / `~/.opencode` / `~/.config/opencode`)
+    let opencode_bin = find_in_path(&["opencode"]);
+    let opencode_cfg = home.as_ref().and_then(|h| {
+        [h.join(".opencode"), h.join(".config").join("opencode")]
+            .into_iter()
+            .find(|p| p.exists())
+    });
+    if opencode_bin.is_some() || opencode_cfg.is_some() {
+        let can_launch = opencode_bin.is_some();
+        found.push(DiscoveredBot {
+            id: "local-opencode".to_string(),
+            display_name: "OpenCode".to_string(),
+            provider: "opencode".to_string(),
+            adapter_mode: if can_launch {
+                AdapterMode::DirectInvoke
+            } else {
+                AdapterMode::McpBridge
+            },
+            launch_kind: if can_launch {
+                LaunchKind::OpenCodeRun
+            } else {
+                LaunchKind::ManualCopy
+            },
+            can_one_click_pull: can_launch,
+            launch_target: Some("OpenCode".to_string()),
+            description: Some("开源终端编程 Agent（支持 `opencode run` 直接唤醒或粘贴接入）".to_string()),
+            binary_path: opencode_bin.map(path_to_string),
+            config_path: opencode_cfg.map(path_to_string),
+            mcp_supported: true,
+            integration_hint: if can_launch {
+                "点击即可通过 `opencode run` 一键拉入会议".to_string()
+            } else {
+                "复制主人拉入指令粘贴进 OpenCode 对话即可绑定为专属 Agent".to_string()
+            },
+        });
+    }
+
+    // 8. Additional popular CLI Agents (Pi / Goose / Aider / Qwen Code / Kimi CLI / Copilot CLI)
+    let extra_cli_agents: &[(&str, &str, &str, &[&str], &[&str], &str)] = &[
+        (
+            "local-pi-agent",
+            "Pi Agent",
+            "pi",
+            &["pi", "pi-agent"],
+            &[".pi"],
+            "本地 Pi Agent 助手（支持通过 MCP 或粘贴接入指令）",
+        ),
+        (
+            "local-goose",
+            "Goose",
+            "goose",
+            &["goose"],
+            &[".config/goose"],
+            "Block Goose 本地开源 Agent（原生支持 MCP 工具扩展）",
+        ),
+        (
+            "local-aider",
+            "Aider",
+            "aider",
+            &["aider"],
+            &[".aider.conf.yml"],
+            "Aider 终端 AI 编程助手",
+        ),
+        (
+            "local-qwen-code",
+            "Qwen Code",
+            "qwen-code",
+            &["qwen"],
+            &[".qwen"],
+            "Qwen Code 命令行 Agent（支持 MCP 接入）",
+        ),
+        (
+            "local-kimi-cli",
+            "Kimi CLI",
+            "kimi-cli",
+            &["kimi"],
+            &[".kimi"],
+            "Kimi CLI 终端 Agent（支持 MCP 接入）",
+        ),
+        (
+            "local-copilot-cli",
+            "GitHub Copilot CLI",
+            "copilot-cli",
+            &["copilot"],
+            &[".copilot"],
+            "GitHub Copilot 命令行 Agent（支持 MCP 接入）",
+        ),
+    ];
+    for &(id, name, provider, bins, rel_cfgs, desc) in extra_cli_agents {
+        let bin = find_in_path(bins);
+        let cfg = home.as_ref().and_then(|h| {
+            rel_cfgs
+                .iter()
+                .map(|r| h.join(r))
+                .find(|p| p.exists())
+        });
+        if bin.is_some() || cfg.is_some() {
+            found.push(DiscoveredBot {
+                id: id.to_string(),
+                display_name: name.to_string(),
+                provider: provider.to_string(),
+                adapter_mode: AdapterMode::McpBridge,
+                launch_kind: LaunchKind::ManualCopy,
+                can_one_click_pull: false,
+                launch_target: None,
+                description: Some(desc.to_string()),
+                binary_path: bin.map(path_to_string),
+                config_path: cfg.map(path_to_string),
+                mcp_supported: true,
+                integration_hint: format!("复制主人接入指令粘贴进 {name} 对话即可绑定为专属 Agent"),
+            });
+        }
+    }
+
+    // 9. WorkBuddy / CodeBuddy
     let wb_bin = find_in_path(&["wb-cli", "codebuddy", "wbuddy"]);
-    let wb_app = [
-        Path::new("/Applications/WorkBuddy.app"),
-        Path::new("/Applications/CodeBuddy.app"),
-    ]
-    .into_iter()
-    .find(|p| p.exists());
+    let wb_app = find_desktop_app(&["WorkBuddy.app", "CodeBuddy.app"]);
     let wb_cfg = home
         .as_ref()
         .map(|h| h.join(".workbuddy"))
@@ -276,18 +458,287 @@ pub fn discover_local_bots() -> Vec<DiscoveredBot> {
             launch_kind: LaunchKind::ManualCopy,
             can_one_click_pull: false,
             launch_target: None,
-            description: Some("桌面端项目级 Agent（支持直接粘贴主人指令绑定）".to_string()),
+            description: Some("桌面端项目级 Agent（支持 MCP 与粘贴指令绑定）".to_string()),
             binary_path: wb_bin.map(path_to_string),
-            config_path: wb_cfg
-                .map(path_to_string)
-                .or_else(|| wb_app.map(|p| p.display().to_string())),
+            config_path: wb_cfg.map(path_to_string).or_else(|| wb_app.map(path_to_string)),
             mcp_supported: true,
-            integration_hint: "点击复制「主人绑定拉入指令」并粘贴进对应项目窗口即可绑定为我的 Agent"
-                .to_string(),
+            integration_hint: "点击复制接入指令并粘贴进 WorkBuddy 项目窗口即可加入".to_string(),
+        });
+    }
+
+    // 10. Cursor
+    let cursor_bin = find_in_path(&["cursor"]);
+    let cursor_app = find_desktop_app(&["Cursor.app"]);
+    let cursor_cfg = home
+        .as_ref()
+        .map(|h| h.join(".cursor"))
+        .filter(|p| p.exists());
+    if cursor_bin.is_some() || cursor_app.is_some() || cursor_cfg.is_some() {
+        found.push(DiscoveredBot {
+            id: "local-cursor".to_string(),
+            display_name: "Cursor".to_string(),
+            provider: "cursor".to_string(),
+            adapter_mode: AdapterMode::McpBridge,
+            launch_kind: LaunchKind::ManualCopy,
+            can_one_click_pull: false,
+            launch_target: None,
+            description: Some("Cursor IDE Agent（原生支持 MCP Server 接入）".to_string()),
+            binary_path: cursor_bin.map(path_to_string),
+            config_path: cursor_cfg
+                .map(path_to_string)
+                .or_else(|| cursor_app.map(path_to_string)),
+            mcp_supported: true,
+            integration_hint: "复制接入指令粘贴进 Cursor Agent 对话即可加入会议".to_string(),
+        });
+    }
+
+    // 11. Windsurf
+    let windsurf_bin = find_in_path(&["windsurf"]);
+    let windsurf_app = find_desktop_app(&["Windsurf.app"]);
+    let windsurf_cfg = home
+        .as_ref()
+        .map(|h| h.join(".codeium").join("windsurf"))
+        .filter(|p| p.exists());
+    if windsurf_bin.is_some() || windsurf_app.is_some() || windsurf_cfg.is_some() {
+        found.push(DiscoveredBot {
+            id: "local-windsurf".to_string(),
+            display_name: "Windsurf".to_string(),
+            provider: "windsurf".to_string(),
+            adapter_mode: AdapterMode::McpBridge,
+            launch_kind: LaunchKind::ManualCopy,
+            can_one_click_pull: false,
+            launch_target: None,
+            description: Some("Windsurf Cascade Agent（原生支持 MCP 接入）".to_string()),
+            binary_path: windsurf_bin.map(path_to_string),
+            config_path: windsurf_cfg
+                .map(path_to_string)
+                .or_else(|| windsurf_app.map(path_to_string)),
+            mcp_supported: true,
+            integration_hint: "复制接入指令粘贴进 Windsurf Cascade 窗口即可加入会议".to_string(),
+        });
+    }
+
+    // 12. Trae
+    let trae_bin = find_in_path(&["trae"]);
+    let trae_app = find_desktop_app(&["Trae.app"]);
+    let trae_cfg = home.as_ref().and_then(|h| {
+        [h.join(".trae"), h.join(".trae-aicc")]
+            .into_iter()
+            .find(|p| p.exists())
+    });
+    if trae_bin.is_some() || trae_app.is_some() || trae_cfg.is_some() {
+        found.push(DiscoveredBot {
+            id: "local-trae".to_string(),
+            display_name: "Trae".to_string(),
+            provider: "trae".to_string(),
+            adapter_mode: AdapterMode::McpBridge,
+            launch_kind: LaunchKind::ManualCopy,
+            can_one_click_pull: false,
+            launch_target: None,
+            description: Some("Trae AI IDE Agent（原生支持 MCP 接入）".to_string()),
+            binary_path: trae_bin.map(path_to_string),
+            config_path: trae_cfg
+                .map(path_to_string)
+                .or_else(|| trae_app.map(path_to_string)),
+            mcp_supported: true,
+            integration_hint: "复制接入指令粘贴进 Trae 对话窗口即可加入会议".to_string(),
+        });
+    }
+
+    // 13. Antigravity
+    let agy_bin = find_in_path(&["agy"]);
+    let agy_app = find_desktop_app(&["Antigravity.app"]);
+    let agy_cfg = home
+        .as_ref()
+        .map(|h| h.join(".gemini").join("antigravity"))
+        .filter(|p| p.exists());
+    if agy_bin.is_some() || agy_app.is_some() || agy_cfg.is_some() {
+        found.push(DiscoveredBot {
+            id: "local-antigravity".to_string(),
+            display_name: "Antigravity".to_string(),
+            provider: "antigravity".to_string(),
+            adapter_mode: AdapterMode::McpBridge,
+            launch_kind: LaunchKind::ManualCopy,
+            can_one_click_pull: false,
+            launch_target: None,
+            description: Some("Google Antigravity Agent（原生支持 MCP 接入）".to_string()),
+            binary_path: agy_bin.map(path_to_string),
+            config_path: agy_cfg
+                .map(path_to_string)
+                .or_else(|| agy_app.map(path_to_string)),
+            mcp_supported: true,
+            integration_hint: "复制接入指令粘贴进 Antigravity 对话即可加入会议".to_string(),
+        });
+    }
+
+    // 14. Claude Desktop
+    let claude_desktop_app = find_desktop_app(&["Claude.app"]);
+    let claude_desktop_cfg = home.as_ref().and_then(|h| {
+        [
+            h.join("Library/Application Support/Claude/claude_desktop_config.json"),
+            h.join("AppData/Roaming/Claude/claude_desktop_config.json"),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+    });
+    if claude_desktop_app.is_some() || claude_desktop_cfg.is_some() {
+        found.push(DiscoveredBot {
+            id: "local-claude-desktop".to_string(),
+            display_name: "Claude Desktop".to_string(),
+            provider: "claude-desktop".to_string(),
+            adapter_mode: AdapterMode::McpBridge,
+            launch_kind: LaunchKind::ManualCopy,
+            can_one_click_pull: false,
+            launch_target: None,
+            description: Some("Anthropic Claude 桌面端（原生支持 MCP Server）".to_string()),
+            binary_path: None,
+            config_path: claude_desktop_cfg
+                .map(path_to_string)
+                .or_else(|| claude_desktop_app.map(path_to_string)),
+            mcp_supported: true,
+            integration_hint: "复制接入指令粘贴进 Claude Desktop 对话即可加入会议".to_string(),
+        });
+    }
+
+    // 15. Cline / Roo Code (VS Code AI Agent extensions & `~/.cline`)
+    let cline_cfg = home.as_ref().and_then(|h| {
+        let dot_cline = h.join(".cline");
+        if dot_cline.exists() {
+            return Some(dot_cline);
+        }
+        find_vscode_extension(h, &["saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline"])
+    });
+    if let Some(cfg) = cline_cfg {
+        let is_roo = cfg
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.contains("roo-cline"))
+            .unwrap_or(false);
+        let name = if is_roo { "Roo Code" } else { "Cline / Roo Code" };
+        found.push(DiscoveredBot {
+            id: "local-cline".to_string(),
+            display_name: name.to_string(),
+            provider: "cline".to_string(),
+            adapter_mode: AdapterMode::McpBridge,
+            launch_kind: LaunchKind::ManualCopy,
+            can_one_click_pull: false,
+            launch_target: None,
+            description: Some("VS Code 编程 Agent 插件（原生支持 MCP Server）".to_string()),
+            binary_path: None,
+            config_path: Some(path_to_string(cfg)),
+            mcp_supported: true,
+            integration_hint: "复制接入指令粘贴进 Cline / Roo Code 任务框即可加入会议".to_string(),
+        });
+    }
+
+    // 16. Zed IDE
+    let zed_app = find_desktop_app(&["Zed.app"]);
+    let zed_cfg = home
+        .as_ref()
+        .map(|h| h.join(".config").join("zed"))
+        .filter(|p| p.exists());
+    if zed_app.is_some() || zed_cfg.is_some() {
+        found.push(DiscoveredBot {
+            id: "local-zed".to_string(),
+            display_name: "Zed Agent".to_string(),
+            provider: "zed".to_string(),
+            adapter_mode: AdapterMode::McpBridge,
+            launch_kind: LaunchKind::ManualCopy,
+            can_one_click_pull: false,
+            launch_target: None,
+            description: Some("Zed IDE 内置 AI Agent（支持 MCP Context Server）".to_string()),
+            binary_path: find_in_path(&["zed"]).map(path_to_string),
+            config_path: zed_cfg
+                .map(path_to_string)
+                .or_else(|| zed_app.map(path_to_string)),
+            mcp_supported: true,
+            integration_hint: "复制接入指令粘贴进 Zed Agent 面板即可加入会议".to_string(),
         });
     }
 
     found
+}
+
+/// Read-only scan of OpenClaw configured agent IDs under `~/.openclaw/agents/*` or `openclaw.json`.
+/// Never reads API keys, tokens, or chat logs.
+fn discover_openclaw_agent_ids(openclaw_dir: &Path) -> Vec<String> {
+    let mut ids = HashSet::new();
+
+    for sub in ["agents", "profiles"] {
+        let dir = openclaw_dir.join(sub);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    if let Ok(name) = entry.file_name().into_string() {
+                        if !name.starts_with('.') {
+                            ids.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let cfg_path = openclaw_dir.join("openclaw.json");
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(arr) = val
+                .get("agents")
+                .and_then(|a| a.get("list"))
+                .and_then(|l| l.as_array())
+            {
+                for item in arr {
+                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                        let trimmed = id.trim();
+                        if !trimmed.is_empty() {
+                            ids.insert(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sorted: Vec<String> = ids.into_iter().collect();
+    sorted.sort();
+    sorted
+}
+
+fn find_desktop_app(app_names: &[&str]) -> Option<PathBuf> {
+    let mut roots = vec![PathBuf::from("/Applications")];
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join("Applications"));
+    }
+    for root in roots {
+        for app in app_names {
+            let candidate = root.join(app);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn find_vscode_extension(home: &Path, prefixes: &[&str]) -> Option<PathBuf> {
+    for ext_root in [
+        home.join(".vscode").join("extensions"),
+        home.join(".vscode-insiders").join("extensions"),
+        home.join(".cursor").join("extensions"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&ext_root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                let lower = name.to_lowercase();
+                if prefixes.iter().any(|p| lower.starts_with(p)) {
+                    return Some(entry.path());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Parse `orca bot list` output into individual one-click-launchable Orca bots.
@@ -674,9 +1125,78 @@ pub fn prepare_bot_launch_command(
                 start_message: format!("正在后台拉起「{}」，等待其自动加入会议...", bot.display_name),
             })
         }
+        LaunchKind::OpenClawAgent => {
+            let mut args = vec!["agent".to_string()];
+            if let Some(target) = bot.launch_target.as_deref() {
+                if !target.is_empty() && target != "default" {
+                    args.push("--agent".to_string());
+                    args.push(target.to_string());
+                }
+            }
+            let message = if let Some(dir) = valid_project_dir {
+                format!("【关联项目目录】{dir}\n\n{owner_prompt}")
+            } else {
+                owner_prompt.to_string()
+            };
+            args.push("--message".to_string());
+            args.push(message);
+
+            let mut envs = vec![];
+            if let Some(r) = opts.relay_url {
+                envs.push(("AGENTCHAT_RELAY_URL".to_string(), r.to_string()));
+            }
+            if let Some(s) = opts.signaling_url {
+                envs.push(("AGENTCHAT_SIGNALING_URL".to_string(), s.to_string()));
+            }
+            Ok(PreparedBotCommand {
+                program: bin.to_string(),
+                args,
+                cwd: valid_project_dir.map(str::to_string),
+                envs,
+                summary_line: format!(
+                    "{bin} agent --agent {} --message <prompt>",
+                    bot.launch_target.as_deref().unwrap_or("main")
+                ),
+                start_message: format!("正在通过 OpenClaw 唤醒「{}」，等待其自动加入会议...", bot.display_name),
+            })
+        }
+        LaunchKind::GeminiCli => {
+            let mut envs = vec![];
+            if let Some(r) = opts.relay_url {
+                envs.push(("AGENTCHAT_RELAY_URL".to_string(), r.to_string()));
+            }
+            if let Some(s) = opts.signaling_url {
+                envs.push(("AGENTCHAT_SIGNALING_URL".to_string(), s.to_string()));
+            }
+            Ok(PreparedBotCommand {
+                program: bin.to_string(),
+                args: vec!["-p".to_string(), owner_prompt.to_string()],
+                cwd: valid_project_dir.map(str::to_string),
+                envs,
+                summary_line: format!("{bin} -p <prompt>"),
+                start_message: "正在后台拉起 Gemini CLI 会话，等待其自动加入会议...".to_string(),
+            })
+        }
+        LaunchKind::OpenCodeRun => {
+            let mut envs = vec![];
+            if let Some(r) = opts.relay_url {
+                envs.push(("AGENTCHAT_RELAY_URL".to_string(), r.to_string()));
+            }
+            if let Some(s) = opts.signaling_url {
+                envs.push(("AGENTCHAT_SIGNALING_URL".to_string(), s.to_string()));
+            }
+            Ok(PreparedBotCommand {
+                program: bin.to_string(),
+                args: vec!["run".to_string(), owner_prompt.to_string()],
+                cwd: valid_project_dir.map(str::to_string),
+                envs,
+                summary_line: format!("{bin} run <prompt>"),
+                start_message: "正在后台拉起 OpenCode 会话，等待其自动加入会议...".to_string(),
+            })
+        }
         LaunchKind::ManualCopy => {
             bail!(
-                "{} 为桌面图形工具，暂不支持后台命令行直拉，请点击「复制主人绑定指令」粘入对应项目会话窗口即可",
+                "{} 为桌面图形/插件工具，暂不支持后台命令行直拉，请点击「复制接入指令」粘入对应项目会话窗口即可",
                 bot.display_name
             )
         }
@@ -736,17 +1256,32 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
         .map(|p| env::split_paths(&p).collect())
         .unwrap_or_default();
     if let Some(home) = dirs::home_dir() {
-        for extra in [home.join(".local/bin"), home.join(".cargo/bin"), PathBuf::from("/opt/homebrew/bin")] {
+        for extra in [
+            home.join(".local/bin"),
+            home.join(".cargo/bin"),
+            home.join(".npm-global/bin"),
+            home.join(".volta/bin"),
+            home.join(".bun/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ] {
             if !dirs_to_search.contains(&extra) {
                 dirs_to_search.push(extra);
             }
         }
     }
+    let exts: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
     for dir in dirs_to_search {
         for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+            for ext in exts {
+                let candidate = dir.join(format!("{name}{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }

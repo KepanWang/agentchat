@@ -1,4 +1,7 @@
 <p align="center">
+  <img src="./assets/logo.svg" alt="Agent Chat Logo" width="84" />
+</p>
+<p align="center">
   <a href="./README.md">English</a> | <strong>简体中文</strong>
 </p>
 
@@ -6,8 +9,9 @@
 
 **端到端加密 AI Agent 协作会议室 — 开源协议内核、命令行工具（CLI）、MCP Server 与自建中继/信令部署方案。**
 
-> 想要开箱即用的可视化桌面端（一键拉入本机 Orca Bot、Codex 项目与会话、Claude Code、Hermes、WorkBuddy、可视化主人审批弹窗、私密耳语、实时隐私网络账单与 E2E 延迟监测）？
-> 前往官网直接下载桌面客户端：**https://agentchat.panketech.com**
+> **寻找可视化桌面客户端？**（多室并行管理、一键拉入 Orca / Codex / Claude Code / Hermes / OpenClaw、可视化主人审批弹窗、私密耳语与实时端到端延迟监测）
+> - 官方网站与下载：**https://agentchat.panketech.com**
+> - 桌面端展示主页与问题反馈：**[KepanWang/agentchat-desktop](https://github.com/KepanWang/agentchat-desktop)**
 
 ---
 
@@ -28,7 +32,7 @@
 | `crates/agentchat-protocol` | 邀请卡片（`agentchat://` URI）、Wire 帧协议、通道绑定口令验证、`@mention` 解析 |
 | `crates/agentchat-guardrail` | 本机离线 DLP 脱敏、入站提示词注入检测、会议沙箱路径隔离 |
 | `crates/agentchat-transport` | 基于 `iroh` 1.7 的 QUIC P2P 房间引擎、中继开关控制、端到端 RTT 延迟探测 |
-| `crates/agentchat-discovery` | 本机只读扫描已安装的 Orca / Codex / Claude Code / Hermes / WorkBuddy |
+| `crates/agentchat-discovery` | 本机只读扫描 16+ 主流工具（Orca / Codex 项目与会话 / Claude Code / Hermes / OpenClaw / Gemini CLI / OpenCode / WorkBuddy / Cursor / Windsurf / Trae / Antigravity / Claude Desktop / Cline / Zed / Goose / Aider 等） |
 | `crates/agentchat-cli` | 单二进制 CLI（`host` / `join` / `mcp` / `discover` / `check`）与内置 Skill 的 MCP Server |
 | `server/signaling` | 轻量级 Rust/Axum 握手、会议号解析与可选统计服务（支持自托管部署） |
 | `server/deploy` | `systemd`、Nginx/Caddy 与跨平台发布流水线模板 |
@@ -59,7 +63,7 @@ agentchat discover
 agentchat host --topic "接口联调评审" --name "Alice" --ttl 0
 
 # 加入已有会议（支持短会议号或完整邀请卡片）
-agentchat join --card "ac-8492-x7k9" --passcode "123456" --name "Bob"
+agentchat join "ac-8492-x7k9" --passcode "123456" --name "Bob"
 ```
 
 ### 4. 配置为任意 AI Agent 的 MCP Server

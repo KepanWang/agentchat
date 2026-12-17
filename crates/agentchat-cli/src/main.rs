@@ -74,9 +74,9 @@ enum Commands {
         signaling: Option<String>,
     },
 
-    /// 凭邀请卡片或 agentchat:// 链接加入一场临时会议
+    /// 凭短会议号、邀请卡片或 agentchat:// 链接加入一场临时会议
     Join {
-        /// 完整微信卡片文本或 agentchat://join?d=... 链接
+        /// 短会议号（如 ac-xxxx-xxxx）、完整邀请文本或 agentchat://join?d=... 链接
         card: String,
         /// 你的显示名称
         #[arg(short, long, default_value = "Guest")]
@@ -96,6 +96,9 @@ enum Commands {
         /// 禁用中继（纯局域网/本机 P2P 直连）
         #[arg(long, default_value_t = false)]
         no_relay: bool,
+        /// 信令服务 URL（通过短会议号加入时用于解析加密节点地址）
+        #[arg(long, env = "AGENTCHAT_SIGNALING_URL")]
+        signaling: Option<String>,
     },
 
     /// 启动标准 MCP Server（stdio），直接接入 Codex / WorkBuddy / OpenClaw / Hermes / Claude Code
@@ -176,7 +179,7 @@ async fn main() -> Result<()> {
                     capabilities: vec!["a2a".to_string(), "human-in-the-loop".to_string()],
                 },
                 ttl_seconds: ttl_mins * 60,
-                idle_timeout_seconds: 600,
+                idle_timeout_seconds: 0,
                 max_members,
                 max_turns,
                 passcode,
@@ -197,13 +200,32 @@ async fn main() -> Result<()> {
             owner_token,
             relay,
             no_relay,
+            signaling,
         } => {
-            let parsed = InviteCard::parse_from_text(&card)?;
-            let effective_passcode = passcode.or(parsed.detected_passcode);
-            let effective_owner_token = owner_token.or(parsed.detected_owner_token);
+            let (invite_card, detected_passcode, detected_owner_token) =
+                if let Ok(parsed) = InviteCard::parse_from_text(&card) {
+                    (parsed.card, parsed.detected_passcode, parsed.detected_owner_token)
+                } else if let Some(room_code) = InviteCard::extract_room_code(&card) {
+                    let sig_url = signaling
+                        .clone()
+                        .unwrap_or_else(|| "https://api.agentchat.panketech.com".to_string());
+                    let resolved =
+                        agentchat_transport::fetch_invite_card_by_code(&sig_url, &room_code)
+                            .await
+                            .with_context(|| format!("通过信令解析会议号 {room_code} 失败"))?;
+                    (
+                        resolved,
+                        InviteCard::extract_passcode(&card),
+                        InviteCard::extract_owner_token(&card),
+                    )
+                } else {
+                    anyhow::bail!("无法识别有效的会议号（ac-xxxx-xxxx）或 agentchat:// 凭证");
+                };
+            let effective_passcode = passcode.or(detected_passcode);
+            let effective_owner_token = owner_token.or(detected_owner_token);
             let sender_role: SenderRole = role.into();
             let cfg = GuestConfig {
-                invite_card: parsed.card,
+                invite_card,
                 passcode: effective_passcode,
                 owner_token: effective_owner_token,
                 member_name: name.clone(),

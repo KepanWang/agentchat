@@ -1,4 +1,4 @@
-use agentchat_protocol::{MemberEventKind, SenderRole};
+use agentchat_protocol::MemberEventKind;
 use agentchat_transport::{RoomEvent, RoomHandle, SendOutcome};
 use anyhow::Result;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -18,7 +18,7 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
     println!("============================================================");
 
     if status.is_host {
-        println!("\n📨 复制以下卡片发给朋友（对方可直接贴进 Codex / WorkBuddy / OpenClaw）：\n");
+        println!("\n📨 复制以下卡片发给协作者（可直接贴进 Codex / WorkBuddy / OpenClaw 等 Agent）：\n");
         println!("{}", card.to_wechat_prompt_card(passcode.as_deref())?);
         println!("\n------------------------------------------------------------");
     } else {
@@ -34,18 +34,14 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
                 RoomEvent::MessageReceived {
                     message,
                     is_from_self,
-                    trust_level,
                     inbound_guardrail,
+                    ..
                 } => {
-                    let role_tag = match message.sender_role {
-                        SenderRole::Human => "人类",
-                        SenderRole::Agent => "Agent",
-                        SenderRole::System => "系统",
-                    };
+                    let role_tag = message.display_role_tag();
                     let self_tag = if is_from_self { " (我)" } else { "" };
                     println!(
-                        "\n[#{}][{} · {}{} | {:?}]: {}",
-                        message.seq, role_tag, message.sender_name, self_tag, trust_level, message.content
+                        "\n[#{}][{}{} · {}]: {}",
+                        message.seq, message.sender_name, self_tag, role_tag, message.content
                     );
                     if !inbound_guardrail.findings.is_empty() {
                         println!(
@@ -93,8 +89,12 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
                     };
                     let lock_str = if room_locked { " [房间已满并自动锁门]" } else { "" };
                     println!(
-                        "\n🔔 {} ({:?}) {}（当前 {} 人）{}",
-                        member.name, member.role, action, members_count, lock_str
+                        "\n🔔 {} ({}) {}（当前 {} 席）{}",
+                        member.name,
+                        member.display_role_tag(),
+                        action,
+                        members_count,
+                        lock_str
                     );
                 }
                 RoomEvent::RoomExtended { expires_at } => {
@@ -132,6 +132,12 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
                 st.turns_used,
                 st.max_turns
             );
+            let roster: Vec<String> = st
+                .members
+                .iter()
+                .map(|m| format!("{} ({})", m.name, m.display_role_tag()))
+                .collect();
+            println!("👥 房内席位: {}", roster.join(" | "));
             println!(
                 "🔒 隐私网络账单: 云端业务内容={} B | 云端握手={} B | P2P 加密发送={} B | P2P 加密接收={} B",
                 st.stats.cloud_content_bytes,

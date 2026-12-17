@@ -9,7 +9,10 @@ use agentchat_protocol::{
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayConfig as IrohRelayConfig, RelayMap, RelayMode,
+    RelayUrl,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -247,9 +250,10 @@ fn compute_trust_level(
 async fn bind_iroh_endpoint(relay: &RelayConfig, alpns: Vec<Vec<u8>>) -> Result<Endpoint> {
     let builder = match relay {
         RelayConfig::Default => Endpoint::builder(presets::N0).alpns(alpns),
+        // Keep relay transport slot initialized empty so user can hot-toggle relay ON/OFF live inside an active room!
         RelayConfig::Disabled => Endpoint::builder(presets::Minimal)
             .alpns(alpns)
-            .relay_mode(RelayMode::Disabled),
+            .relay_mode(RelayMode::Custom(RelayMap::empty())),
         RelayConfig::Custom { url } => {
             let relay_url = RelayUrl::from_str(url)
                 .with_context(|| format!("无效的自定义中继 URL: {url}"))?;
@@ -304,7 +308,7 @@ pub struct HostRoomInner {
     turns_used: AtomicU32,
     failed_auth_attempts: AtomicU32,
     closed: AtomicBool,
-    allow_relay: bool,
+    allow_relay: AtomicBool,
     latency_ms: AtomicU32, // 0 means not measured yet
     last_activity_ts: AtomicU64,
     stats: AtomicStats,
@@ -329,7 +333,7 @@ pub struct GuestSessionInner {
     turns_used: AtomicU32,
     max_turns: u32,
     closed: AtomicBool,
-    allow_relay: bool,
+    allow_relay: AtomicBool,
     latency_ms: AtomicU32, // 0 means not measured yet
     stats: AtomicStats,
     outbound_tx: mpsc::Sender<WireFrame>,
@@ -411,7 +415,7 @@ impl RoomHandle {
             turns_used: AtomicU32::new(0),
             failed_auth_attempts: AtomicU32::new(0),
             closed: AtomicBool::new(false),
-            allow_relay: !matches!(cfg.relay, RelayConfig::Disabled),
+            allow_relay: AtomicBool::new(!matches!(cfg.relay, RelayConfig::Disabled)),
             latency_ms: AtomicU32::new(0),
             last_activity_ts: AtomicU64::new(now.max(0) as u64),
             stats: AtomicStats::new(),
@@ -649,7 +653,7 @@ impl RoomHandle {
             turns_used: AtomicU32::new(turns_used),
             max_turns,
             closed: AtomicBool::new(false),
-            allow_relay: !matches!(effective_relay, RelayConfig::Disabled),
+            allow_relay: AtomicBool::new(!matches!(effective_relay, RelayConfig::Disabled)),
             latency_ms: AtomicU32::new(0),
             stats,
             outbound_tx,
@@ -1300,6 +1304,45 @@ impl RoomHandle {
         }
     }
 
+    /// Live hot-switch encrypted relay fallback ON or OFF on an active running room
+    /// using iroh's runtime `insert_relay` / `remove_relay` API (no room restart required!).
+    pub async fn set_allow_relay(&self, allow: bool, fallback_relay_url: Option<&str>) -> Result<bool> {
+        let (endpoint, flag, card_relay) = match self {
+            RoomHandle::Host(h) => (&h.endpoint, &h.allow_relay, h.invite_card.relay_url.as_deref()),
+            RoomHandle::Guest(g) => (&g.endpoint, &g.allow_relay, g.invite_card.relay_url.as_deref()),
+        };
+
+        if !allow {
+            // Immediately strip all active relay URLs -> enforce strict direct P2P only.
+            let mut urls_to_remove: Vec<RelayUrl> =
+                endpoint.addr().relay_urls().cloned().collect();
+            for candidate in [fallback_relay_url, card_relay].into_iter().flatten() {
+                if let Ok(u) = RelayUrl::from_str(candidate) {
+                    if !urls_to_remove.contains(&u) {
+                        urls_to_remove.push(u);
+                    }
+                }
+            }
+            for url in urls_to_remove {
+                let _ = endpoint.remove_relay(&url).await;
+            }
+            flag.store(false, Ordering::Relaxed);
+            Ok(false)
+        } else {
+            // Hot-insert the configured encrypted relay URL back into the live Endpoint.
+            let url_str = fallback_relay_url
+                .or(card_relay)
+                .ok_or_else(|| anyhow::anyhow!("未配置可用的加密中继节点地址"))?;
+            let relay_url = RelayUrl::from_str(url_str)
+                .with_context(|| format!("无效的加密中继 URL: {url_str}"))?;
+            let cfg = Arc::new(IrohRelayConfig::from(relay_url.clone()));
+            let _ = endpoint.insert_relay(relay_url, cfg).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.online()).await;
+            flag.store(true, Ordering::Relaxed);
+            Ok(true)
+        }
+    }
+
     pub async fn status(&self) -> RoomStatus {
         match self {
             RoomHandle::Host(h) => {
@@ -1320,7 +1363,7 @@ impl RoomHandle {
                     max_turns: h.invite_card.max_turns,
                     expires_at: h.expires_at.load(Ordering::Relaxed),
                     closed: h.closed.load(Ordering::Relaxed),
-                    allow_relay: h.allow_relay,
+                    allow_relay: h.allow_relay.load(Ordering::Relaxed),
                     latency_ms: match h.latency_ms.load(Ordering::Relaxed) {
                         0 => None,
                         v => Some(v),
@@ -1344,7 +1387,7 @@ impl RoomHandle {
                     max_turns: g.max_turns,
                     expires_at: g.expires_at.load(Ordering::Relaxed),
                     closed: g.closed.load(Ordering::Relaxed),
-                    allow_relay: g.allow_relay,
+                    allow_relay: g.allow_relay.load(Ordering::Relaxed),
                     latency_ms: match g.latency_ms.load(Ordering::Relaxed) {
                         0 => None,
                         v => Some(v),

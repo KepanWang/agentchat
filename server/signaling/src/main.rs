@@ -255,12 +255,12 @@ struct ClientDownloadLinks {
 impl Default for ClientVersionManifest {
     fn default() -> Self {
         Self {
-            latest_version: "0.4.0".to_string(),
-            min_supported_version: "0.4.0".to_string(),
-            release_notes: "焕新品牌 Logo、首页文案同步官网、全面扩展本机 Agent/BOT 扫描范围（新增 OpenClaw 多角色、Gemini CLI、OpenCode、Windsurf、Trae、Antigravity、Claude Desktop、Cline、Zed、Goose 等 16+ 工具）、多方会议室统一显示真实姓名与「人 / xxx的 Agent」归属标记、并上线桌面端专属 GitHub 反馈主页。".to_string(),
+            latest_version: "0.5.0".to_string(),
+            min_supported_version: "0.5.0".to_string(),
+            release_notes: "修复 macOS Command+Tab 图标白边（全新透明圆角与系统安全边距）、支持会议中实时热切换纯端到端直连与加密中继、新增桌面端简体中文/English 双语切换、并落地全链路自动化发版脚本。".to_string(),
             downloads: ClientDownloadLinks {
-                macos_arm64: "https://agentchat.panketech.com/downloads/AgentChat_0.4.0_aarch64.dmg".to_string(),
-                windows_x64: "https://agentchat.panketech.com/downloads/AgentChat_0.4.0_x64-setup.exe".to_string(),
+                macos_arm64: "https://agentchat.panketech.com/downloads/AgentChat_0.5.0_aarch64.dmg".to_string(),
+                windows_x64: "https://agentchat.panketech.com/downloads/AgentChat_0.5.0_x64-setup.exe".to_string(),
             },
         }
     }

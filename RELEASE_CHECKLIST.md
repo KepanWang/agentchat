@@ -1,6 +1,21 @@
 # Agent Chat 发版同步检查清单 (Release Checklist)
 
-每次升级版本号（例如 `0.3.0` → `0.4.0`），**必须同步检查并更新以下全部位置**，避免客户端、官网下载链接、服务端版本接口或 GitHub Release 出现版本错位。
+每次升级版本号（例如 `0.4.0` → `0.5.0`），推荐直接按 **三段式自动化发版工作流** 执行，确保客户端、官网下载链接、服务端版本接口、公开展示仓库与 GitHub Release 100% 同步不遗漏：
+
+```bash
+# Step 1: 统一同步全部代码、官网与展示仓库版本号
+./desktop/scripts/release-bump.sh 0.5.0 "更新说明"
+
+# Step 2: 测试 + 脱敏编译 macOS .dmg + 推送开源 Tag + 触发私有 Windows .exe 编译
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --workspace --offline
+# (编译 macOS .dmg 并验证 strings 隐私审计为 0)
+# ./desktop/scripts/trigger-windows-build.sh v0.5.0
+# gh release download v0.5.0 --repo KepanWang/agentchat-desktop-private --dir dist-releases --clobber
+
+# Step 3: 原子上线（先传安装包 -> 更新官网与 version.json -> 推送展示仓库 -> 自动冒烟验收）
+./desktop/scripts/release-publish.sh 0.5.0 "更新说明"
+```
 
 ---
 

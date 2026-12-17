@@ -1,0 +1,61 @@
+# Agent Chat 发版同步检查清单 (Release Checklist)
+
+每次升级版本号（例如 `0.3.0` → `0.4.0`），**必须同步检查并更新以下全部位置**，避免客户端、官网下载链接、服务端版本接口或 GitHub Release 出现版本错位。
+
+---
+
+## 1. 客户端与协议版本号
+- [ ] `desktop/package.json` → `"version"`
+- [ ] `desktop/src-tauri/Cargo.toml` → `version`
+- [ ] `desktop/src-tauri/tauri.conf.json` → `"version"`
+- [ ] `desktop/src/App.tsx` → `APP_VERSION` 常量（如有）及界面展示（目前通过 `getAppInfo()` 动态读取 `CARGO_PKG_VERSION`）
+- [ ] `crates/agentchat-cli/Cargo.toml` / 根 `Cargo.toml`（如需同步 CLI 版本）
+
+## 2. 服务端版本清单（强制更新与检查更新接口）
+- [ ] `server/signaling/src/main.rs` → `ClientVersionManifest::default()`（`latest_version`、`min_supported_version`、`release_notes`、`downloads`）
+- [ ] 线上服务器 `/opt/agentchat/version.json` → 同步更新 `latest_version`、`min_supported_version`、`release_notes`、`downloads.macos_arm64`、`downloads.windows_x64`
+- [ ] 验证接口返回：`curl -s https://api.agentchat.panketech.com/v1/client/version`
+
+## 3. 官网页面与静态 Skill 文档（极易遗漏！）
+- [ ] `website/index.html`：
+  - Hero 区域主下载按钮 `/downloads/AgentChat_<VER>_aarch64.dmg`
+  - macOS 下载卡片规格版本号 `v<VER> (aarch64-apple-darwin)` 与文件名 `AgentChat_<VER>_aarch64.dmg`
+  - Windows / CLI 下载卡片版本号与链接（保持指向 `https://github.com/KepanWang/agentchat/releases/latest`）
+  - 底部安装步骤中英双语的 `.dmg` 文件名（`perm_r_1` 中文/英文以及静态 HTML）
+- [ ] `website/skill/agentchat.md`：若 MCP 参数或接入流程变更，同步更新
+- [ ] 上传至线上网站目录 `/var/www/agentchat/index.html` 与 `/var/www/agentchat/skill/agentchat.md`
+
+## 4. 编译、隐私脱敏审计与打包
+- [ ] 运行单元测试：`cargo test --workspace --offline`
+- [ ] 使用路径脱敏参数编译 CLI 与桌面端：
+  ```bash
+  export PATH="$HOME/.cargo/bin:$PATH"
+  export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/src"
+  cargo build --release --bin agentchat --offline
+  cd desktop && npm run tauri build -- --bundles app && cd ..
+  cp target/release/agentchat desktop/src-tauri/target/release/bundle/macos/AgentChat.app/Contents/MacOS/agentchat
+  chmod +x desktop/src-tauri/target/release/bundle/macos/AgentChat.app/Contents/MacOS/agentchat
+  ```
+- [ ] **二进制隐私审计**（必须均为 `0`）：
+  ```bash
+  strings target/release/agentchat | grep -icE "($(whoami)|$(basename "$PWD"))"
+  strings desktop/src-tauri/target/release/bundle/macos/AgentChat.app/Contents/MacOS/agentchat-desktop | grep -icE "($(whoami)|$(basename "$PWD"))"
+  ```
+- [ ] 封装 `.dmg` 并上传线上：
+  - 使用 `hdiutil create` 生成 `dist-releases/AgentChat_<VER>_aarch64.dmg`
+  - 上传至线上下载目录 `/var/www/agentchat/downloads/AgentChat_<VER>_aarch64.dmg`
+  - 更新软链接 `ln -sfn AgentChat_<VER>_aarch64.dmg /var/www/agentchat/downloads/AgentChat_latest_aarch64.dmg`
+
+## 5. 开源仓库与多平台 CLI Release
+- [ ] 确认 `git status` 不包含闭源目录（`desktop/`、`website/`、`dist-releases/`）与敏感信息
+- [ ] 推送开源变更并打 Tag 触发 GitHub Actions 编译 Windows / Linux / macOS CLI：
+  ```bash
+  git push origin main
+  git tag -f v<VER>
+  git push origin v<VER> --force
+  ```
+
+## 6. 上线后冒烟验收
+- [ ] `curl -sI https://agentchat.panketech.com/downloads/AgentChat_<VER>_aarch64.dmg` → `200 OK`
+- [ ] `curl -s https://api.agentchat.panketech.com/v1/client/version` → 返回最新 `<VER>`
+- [ ] `curl -s https://agentchat.panketech.com/ | grep -E "AgentChat_<VER>|releases/latest"` → 均已同步

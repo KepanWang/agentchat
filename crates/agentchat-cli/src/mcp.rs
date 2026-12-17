@@ -2,6 +2,7 @@ use agentchat_discovery::discover_local_bots;
 use agentchat_protocol::{AgentCardSummary, InviteCard, MemberInfo, SenderRole, TrustLevel};
 use agentchat_transport::{
     GuestConfig, HostConfig, RelayConfig, RoomEvent, RoomHandle, RoomStatus, SendOutcome,
+    fetch_invite_card_by_code,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -690,13 +691,35 @@ async fn tool_meeting_join(state: Arc<McpState>, args: Value) -> Result<Value> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let parsed = InviteCard::parse_from_text(raw_card)?;
-    let passcode = explicit_passcode.or(parsed.detected_passcode);
-    let owner_token = explicit_owner_token.or(parsed.detected_owner_token);
-    let room_id = parsed.card.room_id.clone();
+    let (card, detected_passcode, detected_owner_token) = if raw_card.contains("agentchat://") {
+        let parsed = InviteCard::parse_from_text(raw_card)?;
+        (
+            parsed.card,
+            parsed.detected_passcode,
+            parsed.detected_owner_token,
+        )
+    } else {
+        let code = InviteCard::extract_room_code(raw_card)
+            .unwrap_or_else(|| raw_card.trim().to_string());
+        let sig_url = state
+            .default_signaling
+            .clone()
+            .or_else(|| std::env::var("AGENTCHAT_SIGNALING_URL").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "https://api.agentchat.panketech.com".to_string());
+        let fetched = fetch_invite_card_by_code(&sig_url, &code).await?;
+        (
+            fetched,
+            InviteCard::extract_passcode(raw_card),
+            InviteCard::extract_owner_token(raw_card),
+        )
+    };
+    let passcode = explicit_passcode.or(detected_passcode);
+    let owner_token = explicit_owner_token.or(detected_owner_token);
+    let room_id = card.room_id.clone();
 
     let cfg = GuestConfig {
-        invite_card: parsed.card,
+        invite_card: card,
         passcode,
         owner_token,
         member_name: member_name.clone(),

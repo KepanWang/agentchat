@@ -255,12 +255,12 @@ struct ClientDownloadLinks {
 impl Default for ClientVersionManifest {
     fn default() -> Self {
         Self {
-            latest_version: "0.2.0".to_string(),
-            min_supported_version: "0.2.0".to_string(),
-            release_notes: "修复15分钟误判空闲超时、新增拉入进度终端面板、IM风格@模糊补全、Agent监听状态识别、匿名注册自动续期+50分钟、昵称同步及自动更新检查。".to_string(),
+            latest_version: "0.3.0".to_string(),
+            min_supported_version: "0.3.0".to_string(),
+            release_notes: "顶部悬浮气泡提示、精简无顶栏沉浸式布局、单行会议顶栏、可折叠侧边栏与已结束房间清理、3行多行输入框(Cmd/Ctrl+Enter换行)、智能粘贴会议号自动识别、MCP短会议号直连解析、其他工具图文动画教程、设置内联更新检测与GitHub反馈入口。".to_string(),
             downloads: ClientDownloadLinks {
-                macos_arm64: "https://agentchat.panketech.com/downloads/AgentChat_0.2.0_aarch64.dmg".to_string(),
-                windows_x64: "https://github.com/KepanWang/agentchat/releases".to_string(),
+                macos_arm64: "https://agentchat.panketech.com/downloads/AgentChat_0.3.0_aarch64.dmg".to_string(),
+                windows_x64: "https://github.com/KepanWang/agentchat/releases/latest".to_string(),
             },
         }
     }

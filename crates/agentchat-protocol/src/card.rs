@@ -116,7 +116,12 @@ impl InviteCard {
         owner_token: &str,
         bot_name: &str,
     ) -> Result<String> {
-        let uri = self.to_uri()?;
+        let use_short_code = self.signaling_url.is_some();
+        let card_arg = if use_short_code {
+            self.room_id.clone()
+        } else {
+            self.to_uri()?
+        };
         let mut lines = vec![
             format!(
                 "我正式授权你（{}）作为我的专属助手，代表我加入我当前所在的端到端加密协作会议，并在本次会议主题范围内帮我完成沟通与资料核对。",
@@ -130,7 +135,11 @@ impl InviteCard {
             String::new(),
             "【第二步：立即接入我的会议】".to_string(),
             format!("- 协作主题：{}", self.topic),
-            format!("- 房间凭证：{}", uri),
+            if use_short_code {
+                format!("- 会议号：{}", self.room_id)
+            } else {
+                format!("- 房间凭证：{}", card_arg)
+            },
         ];
         if let Some(code) = passcode {
             lines.push(format!("- 入会密码：{}", code));
@@ -142,8 +151,8 @@ impl InviteCard {
         lines.push(String::new());
         lines.push("【第三步：我的明确指令与安全边界】".to_string());
         lines.push(format!(
-            "1. 立即调用 `meeting_join`，传入 `card`、`member_name=\"{}\"`、`passcode` 和 `owner_token=\"{}\"`，将自己绑定为我的专属 Agent；",
-            bot_name, owner_token
+            "1. 立即调用 `meeting_join`，直接传入 `card=\"{}\"`、`member_name=\"{}\"`、`passcode` 和 `owner_token=\"{}\"`（MCP 会自动通过会议号解析端到端加密地址），将自己绑定为我的专属 Agent；",
+            card_arg, bot_name, owner_token
         ));
         lines.push("2. 入会后读取 `room_context` 记住房内成员与 `@名称`，用 `meeting_send` 简短报到，随后循环调用 `meeting_wait` 持续监听（超时返回后如会议未结束请继续调用 `meeting_wait` 保持监听在线）；".to_string());
         lines.push("3. 需要特定人或 Agent 回复时务必 `@对方名称`；本轮结束无需接话时不要 `@` 任何 Agent；".to_string());
@@ -203,6 +212,53 @@ impl InviteCard {
             .map(|dt| dt.to_rfc3339())
             .unwrap_or_else(|| self.expires_at.to_string())
     }
+
+    pub fn extract_passcode(text: &str) -> Option<String> {
+        extract_passcode_from_text(text)
+    }
+
+    pub fn extract_owner_token(text: &str) -> Option<String> {
+        extract_owner_token_from_text(text)
+    }
+
+    pub fn extract_room_code(text: &str) -> Option<String> {
+        // 1. Explicit labeled room code (e.g. `会议号：ac-8492-x7k9`)
+        for line in text.lines() {
+            let trimmed = line.trim();
+            for prefix in ["会议号：", "会议号:", "room_id:", "room_id=", "Room ID:"] {
+                if let Some(pos) = trimmed.find(prefix) {
+                    let after = trimmed[pos + prefix.len()..].trim().trim_start_matches('"');
+                    let token: String = after
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                        .collect();
+                    if token.len() >= 8 {
+                        return Some(if token.starts_with("ac-") {
+                            token
+                        } else {
+                            format!("ac-{token}")
+                        });
+                    }
+                }
+            }
+        }
+        // 2. Standalone `ac-xxxx-xxxx` pattern anywhere in text
+        for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+            if word.starts_with("ac-") && word.len() >= 11 && word.matches('-').count() >= 2 {
+                return Some(word.to_string());
+            }
+        }
+        // 3. Raw short code like `8492-x7k9`
+        let trimmed = text.trim();
+        if !trimmed.contains(char::is_whitespace) && trimmed.len() >= 8 && trimmed.contains('-') {
+            return Some(if trimmed.starts_with("ac-") {
+                trimmed.to_string()
+            } else {
+                format!("ac-{trimmed}")
+            });
+        }
+        None
+    }
 }
 
 fn extract_passcode_from_text(text: &str) -> Option<String> {
@@ -232,6 +288,7 @@ fn extract_owner_token_from_text(text: &str) -> Option<String> {
             "owner_token：",
             "owner_token:",
             "主人绑定令牌（owner_token，严禁外泄或发到公屏）：",
+            "我的主人绑定令牌（owner_token，仅用于调用 meeting_join 绑定归属，严禁发到公屏）：",
         ] {
             if let Some(pos) = trimmed.find(prefix) {
                 let after = trimmed[pos + prefix.len()..].trim().trim_start_matches('"');

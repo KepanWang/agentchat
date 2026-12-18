@@ -255,12 +255,12 @@ struct ClientDownloadLinks {
 impl Default for ClientVersionManifest {
     fn default() -> Self {
         Self {
-            latest_version: "0.6.0".to_string(),
+            latest_version: "0.6.1".to_string(),
             min_supported_version: "0.6.0".to_string(),
-            release_notes: "修复 Windows 端拉入 Codex 误选 Unix 脚本问题；支持实时修改 Agent 名称并通知 MCP 更新 @提及；区分房主「散会」与参会者「退出」并增加确认弹窗且联动退出绑定 Agent；新增右侧主动请出 Agent 按钮与全链路消息引用回复。".to_string(),
+            release_notes: "新增右下角新版本发现悬浮卡片与常驻更新徽章，支持每 30 分钟后台静默检测更新并一键下载安装。".to_string(),
             downloads: ClientDownloadLinks {
-                macos_arm64: "https://agentchat.panketech.com/downloads/AgentChat_0.6.0_aarch64.dmg".to_string(),
-                windows_x64: "https://agentchat.panketech.com/downloads/AgentChat_0.6.0_x64-setup.exe".to_string(),
+                macos_arm64: "https://agentchat.panketech.com/downloads/AgentChat_0.6.1_aarch64.dmg".to_string(),
+                windows_x64: "https://agentchat.panketech.com/downloads/AgentChat_0.6.1_x64-setup.exe".to_string(),
             },
         }
     }

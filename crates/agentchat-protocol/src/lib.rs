@@ -6,7 +6,7 @@ pub use auth::{compute_passcode_proof, generate_nonce_hex, generate_passcode, ve
 pub use card::{InviteCard, ParsedInvite};
 pub use wire::{
     AgentCardSummary, ApprovalDecision, ApprovalRequest, AttachmentMeta, ChatMessage,
-    MemberEventKind, MemberInfo, PrivateWhisper, SenderRole, TrustLevel, WireFrame,
+    MemberEventKind, MemberInfo, PrivateWhisper, QuotedMessage, SenderRole, TrustLevel, WireFrame,
     extract_mentions,
 };
 

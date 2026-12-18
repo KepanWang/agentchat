@@ -2,9 +2,9 @@ use crate::framing::{read_frame, write_frame};
 use agentchat_guardrail::{GuardrailReport, LocalGuardrail};
 use agentchat_protocol::{
     ALPN, AgentCardSummary, ApprovalDecision, ApprovalRequest, AttachmentMeta, ChatMessage,
-    InviteCard, MemberEventKind, MemberInfo, PrivateWhisper, SenderRole, TrustLevel, WireFrame,
-    compute_passcode_proof, extract_mentions, generate_nonce_hex, generate_passcode,
-    verify_passcode_proof,
+    InviteCard, MemberEventKind, MemberInfo, PrivateWhisper, QuotedMessage, SenderRole,
+    TrustLevel, WireFrame, compute_passcode_proof, extract_mentions, generate_nonce_hex,
+    generate_passcode, verify_passcode_proof,
 };
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -193,6 +193,12 @@ pub enum RoomEvent {
         member_id: String,
         listening: bool,
     },
+    MemberRenamed {
+        member_id: String,
+        old_name: String,
+        new_name: String,
+        is_self: bool,
+    },
     RoomClosed {
         reason: String,
     },
@@ -324,7 +330,7 @@ pub struct GuestSessionInner {
     issued_owner_token: Option<String>,
     local_member_id: String,
     local_owner_id: Option<String>,
-    local_member_name: String,
+    local_member_name: std::sync::RwLock<String>,
     local_role: SenderRole,
     guardrail: LocalGuardrail,
     members: RwLock<Vec<MemberInfo>>,
@@ -659,7 +665,7 @@ impl RoomHandle {
             issued_owner_token,
             local_member_id: member_id,
             local_owner_id: owner_id,
-            local_member_name: cfg.member_name,
+            local_member_name: std::sync::RwLock::new(cfg.member_name),
             local_role: cfg.role,
             guardrail: LocalGuardrail::new(cfg.guardrail_block_high),
             members: RwLock::new(members),
@@ -853,6 +859,37 @@ impl RoomHandle {
                                     },
                                 );
                             }
+                            WireFrame::MemberRenamed {
+                                member_id,
+                                old_name,
+                                new_name,
+                            } => {
+                                {
+                                    let mut guard = reader_inner.members.write().await;
+                                    if let Some(m) =
+                                        guard.iter_mut().find(|m| m.member_id == member_id)
+                                    {
+                                        m.name = new_name.clone();
+                                    }
+                                    for m in guard.iter_mut() {
+                                        if m.owner_id.as_deref() == Some(member_id.as_str()) {
+                                            m.owner_name = Some(new_name.clone());
+                                        }
+                                    }
+                                }
+                                let is_self = member_id == reader_inner.local_member_id;
+                                if is_self {
+                                    if let Ok(mut name_w) = reader_inner.local_member_name.write() {
+                                        *name_w = new_name.clone();
+                                    }
+                                }
+                                let _ = reader_inner.events_tx.send(RoomEvent::MemberRenamed {
+                                    member_id,
+                                    old_name,
+                                    new_name,
+                                    is_self,
+                                });
+                            }
                             WireFrame::RoomClosed { reason } => {
                                 reader_inner.closed.store(true, Ordering::Relaxed);
                                 let _ = reader_inner
@@ -1001,6 +1038,7 @@ impl RoomHandle {
         &self,
         content: String,
         role_override: Option<SenderRole>,
+        reply_to: Option<QuotedMessage>,
         a2a_task_id: Option<String>,
         attachments: Vec<AttachmentMeta>,
         allow_redacted: bool,
@@ -1046,15 +1084,25 @@ impl RoomHandle {
                 h.last_activity_ts
                     .store(Utc::now().timestamp().max(0) as u64, Ordering::Relaxed);
 
+                let sender_name = h
+                    .members
+                    .read()
+                    .await
+                    .iter()
+                    .find(|m| m.member_id == h.local_member.member_id)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| h.local_member.name.clone());
+
                 let msg = ChatMessage {
                     seq,
                     msg_id: msg_id.clone(),
                     sender_id: h.local_member.member_id.clone(),
-                    sender_name: h.local_member.name.clone(),
+                    sender_name,
                     sender_role: role_override.unwrap_or(h.local_member.role),
                     sender_owner_id: None,
                     sender_owner_name: None,
                     mentions: extract_mentions(&final_content),
+                    reply_to,
                     content: final_content,
                     a2a_task_id,
                     attachments,
@@ -1078,6 +1126,7 @@ impl RoomHandle {
                     msg_id: msg_id.clone(),
                     content: final_content,
                     sender_role_override: role_override,
+                    reply_to,
                     a2a_task_id,
                     attachments,
                 };
@@ -1191,7 +1240,11 @@ impl RoomHandle {
                         whisper: PrivateWhisper {
                             msg_id,
                             sender_id: g.local_member_id.clone(),
-                            sender_name: g.local_member_name.clone(),
+                            sender_name: g
+                                .local_member_name
+                                .read()
+                                .map(|s| s.clone())
+                                .unwrap_or_default(),
                             sender_role: g.local_role,
                             target_member_id,
                             content,
@@ -1225,7 +1278,11 @@ impl RoomHandle {
         let req = ApprovalRequest {
             request_id: request_id.clone(),
             requester_id: g.local_member_id.clone(),
-            requester_name: g.local_member_name.clone(),
+            requester_name: g
+                .local_member_name
+                .read()
+                .map(|s| s.clone())
+                .unwrap_or_default(),
             title,
             detail,
             proposed_action,
@@ -1304,7 +1361,11 @@ impl RoomHandle {
                     approved,
                     owner_note,
                     decided_by_id: g.local_member_id.clone(),
-                    decided_by_name: g.local_member_name.clone(),
+                    decided_by_name: g
+                        .local_member_name
+                        .read()
+                        .map(|s| s.clone())
+                        .unwrap_or_default(),
                     timestamp: Utc::now().timestamp(),
                 };
                 g.outbound_tx
@@ -1413,6 +1474,66 @@ impl RoomHandle {
         }
     }
 
+    /// Rename a room member (allowed for self, the Agent's verified Owner, or the room Host).
+    /// Broadcasts `MemberRenamed` to all participants including the renamed Agent so its MCP `@mention` updates live!
+    pub async fn rename_member(&self, target_member_id: &str, new_name: &str) -> Result<()> {
+        let clean = new_name.trim();
+        if clean.is_empty() {
+            bail!("新名称不能为空");
+        }
+        if clean.chars().count() > 40 {
+            bail!("名称长度不能超过 40 个字符");
+        }
+        match self {
+            RoomHandle::Host(h) => {
+                apply_rename_on_host(h, &h.local_member.member_id, target_member_id, clean).await
+            }
+            RoomHandle::Guest(g) => {
+                if g.closed.load(Ordering::Relaxed) {
+                    bail!("会议已关闭");
+                }
+                g.outbound_tx
+                    .send(WireFrame::RenameMember {
+                        target_member_id: target_member_id.to_string(),
+                        new_name: clean.to_string(),
+                    })
+                    .await
+                    .context("发送改名请求失败")?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Remove / kick a member from the room (allowed for an Agent's verified Owner, or the room Host).
+    /// Immediately sends `RoomClosed` to the kicked Agent so it stops listening and disconnects cleanly!
+    pub async fn kick_member(&self, target_member_id: &str, reason: &str) -> Result<()> {
+        match self {
+            RoomHandle::Host(h) => {
+                apply_kick_on_host(
+                    h,
+                    &h.local_member.member_id,
+                    target_member_id,
+                    reason,
+                    MemberEventKind::Kicked,
+                )
+                .await
+            }
+            RoomHandle::Guest(g) => {
+                if g.closed.load(Ordering::Relaxed) {
+                    bail!("会议已关闭");
+                }
+                g.outbound_tx
+                    .send(WireFrame::KickMember {
+                        target_member_id: target_member_id.to_string(),
+                        reason: reason.to_string(),
+                    })
+                    .await
+                    .context("发送请出请求失败")?;
+                Ok(())
+            }
+        }
+    }
+
     pub async fn close(&self, reason: &str) -> Result<()> {
         match self {
             RoomHandle::Host(h) => {
@@ -1433,6 +1554,7 @@ impl RoomHandle {
                 if let Some(sig_url) = &h.signaling_url {
                     let _ = delete_room_on_signaling(sig_url, &h.invite_card.room_id).await;
                 }
+                tokio::time::sleep(Duration::from_millis(60)).await;
                 h.endpoint.close().await;
                 Ok(())
             }
@@ -1440,6 +1562,14 @@ impl RoomHandle {
                 if g.closed.swap(true, Ordering::Relaxed) {
                     return Ok(());
                 }
+                // Notify Host of graceful departure so Host also disconnects our bound Agents!
+                let _ = g
+                    .outbound_tx
+                    .send(WireFrame::LeaveRoom {
+                        reason: reason.to_string(),
+                    })
+                    .await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
                 let _ = g.events_tx.send(RoomEvent::RoomClosed {
                     reason: reason.to_string(),
                 });
@@ -1452,7 +1582,11 @@ impl RoomHandle {
     pub fn local_member_name(&self) -> String {
         match self {
             RoomHandle::Host(h) => h.local_member.name.clone(),
-            RoomHandle::Guest(g) => g.local_member_name.clone(),
+            RoomHandle::Guest(g) => g
+                .local_member_name
+                .read()
+                .map(|s| s.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -1462,6 +1596,122 @@ impl RoomHandle {
             RoomHandle::Guest(g) => g.local_role,
         }
     }
+}
+
+async fn apply_rename_on_host(
+    host: &Arc<HostRoomInner>,
+    caller_id: &str,
+    target_member_id: &str,
+    new_name: &str,
+) -> Result<()> {
+    let clean = new_name.trim();
+    if clean.is_empty() {
+        bail!("新名称不能为空");
+    }
+    let is_host = caller_id == host.local_member.member_id;
+    let old_name = {
+        let mut guard = host.members.write().await;
+        let idx = guard
+            .iter()
+            .position(|m| m.member_id == target_member_id)
+            .ok_or_else(|| anyhow::anyhow!("未找到目标成员: {target_member_id}"))?;
+        let allowed = is_host
+            || guard[idx].member_id == caller_id
+            || guard[idx].owner_id.as_deref() == Some(caller_id);
+        if !allowed {
+            bail!("仅成员本人、对应主人或房主有权修改名称");
+        }
+        let prev = guard[idx].name.clone();
+        if prev == clean {
+            return Ok(());
+        }
+        guard[idx].name = clean.to_string();
+        let renamed_is_human = guard[idx].role == SenderRole::Human;
+        if renamed_is_human {
+            for m in guard.iter_mut() {
+                if m.owner_id.as_deref() == Some(target_member_id) {
+                    m.owner_name = Some(clean.to_string());
+                }
+            }
+        }
+        prev
+    };
+
+    let frame = WireFrame::MemberRenamed {
+        member_id: target_member_id.to_string(),
+        old_name: old_name.clone(),
+        new_name: clean.to_string(),
+    };
+    let txs: Vec<mpsc::Sender<WireFrame>> = host.peer_txs.read().await.values().cloned().collect();
+    for tx in txs {
+        let _ = tx.send(frame.clone()).await;
+    }
+    let _ = host.events_tx.send(RoomEvent::MemberRenamed {
+        member_id: target_member_id.to_string(),
+        old_name,
+        new_name: clean.to_string(),
+        is_self: target_member_id == host.local_member.member_id,
+    });
+    Ok(())
+}
+
+async fn apply_kick_on_host(
+    host: &Arc<HostRoomInner>,
+    caller_id: &str,
+    target_member_id: &str,
+    reason: &str,
+    kind: MemberEventKind,
+) -> Result<()> {
+    if target_member_id == host.local_member.member_id {
+        bail!("无法请出会议房主");
+    }
+    let is_host = caller_id == host.local_member.member_id;
+    let (removed, members_count, room_locked) = {
+        let mut guard = host.members.write().await;
+        let Some(idx) = guard.iter().position(|m| m.member_id == target_member_id) else {
+            return Ok(());
+        };
+        let allowed = is_host || guard[idx].owner_id.as_deref() == Some(caller_id);
+        if !allowed {
+            bail!("仅该 Agent 的主人或房主有权将其请出会议");
+        }
+        let removed = guard.remove(idx);
+        let len = guard.len();
+        (
+            removed,
+            len as u16,
+            host.manual_locked.load(Ordering::Relaxed)
+                || len >= host.invite_card.max_members as usize,
+        )
+    };
+
+    // Notify the removed peer with RoomClosed so MCP Agents immediately exit their wait loop!
+    if let Some(tx) = host.peer_txs.write().await.remove(target_member_id) {
+        let _ = tx
+            .send(WireFrame::RoomClosed {
+                reason: reason.to_string(),
+            })
+            .await;
+        drop(tx);
+    }
+
+    let evt = WireFrame::MemberEvent {
+        kind,
+        member: removed.clone(),
+        members_count,
+        room_locked,
+    };
+    let txs: Vec<mpsc::Sender<WireFrame>> = host.peer_txs.read().await.values().cloned().collect();
+    for tx in txs {
+        let _ = tx.send(evt.clone()).await;
+    }
+    let _ = host.events_tx.send(RoomEvent::MemberChanged {
+        kind,
+        member: removed,
+        members_count,
+        room_locked,
+    });
+    Ok(())
 }
 
 async fn broadcast_from_host(host: &Arc<HostRoomInner>, msg: ChatMessage) {
@@ -1759,6 +2009,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                         msg_id,
                         content,
                         sender_role_override,
+                        reply_to,
                         a2a_task_id,
                         attachments,
                     } => {
@@ -1774,15 +2025,28 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                         host.last_activity_ts
                             .store(Utc::now().timestamp().max(0) as u64, Ordering::Relaxed);
 
+                        // Read current live name & owner_name in case the Agent or Owner was renamed.
+                        let (live_name, live_owner_name) = {
+                            let guard = host.members.read().await;
+                            guard
+                                .iter()
+                                .find(|m| m.member_id == new_member.member_id)
+                                .map(|m| (m.name.clone(), m.owner_name.clone()))
+                                .unwrap_or_else(|| {
+                                    (new_member.name.clone(), new_member.owner_name.clone())
+                                })
+                        };
+
                         let msg = ChatMessage {
                             seq,
                             msg_id,
                             sender_id: new_member.member_id.clone(),
-                            sender_name: new_member.name.clone(),
+                            sender_name: live_name,
                             sender_role: sender_role_override.unwrap_or(new_member.role),
                             sender_owner_id: new_member.owner_id.clone(),
-                            sender_owner_name: new_member.owner_name.clone(),
+                            sender_owner_name: live_owner_name,
                             mentions: extract_mentions(&content),
+                            reply_to,
                             content,
                             a2a_task_id,
                             attachments,
@@ -1901,6 +2165,36 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                             });
                         }
                     }
+                    WireFrame::RenameMember {
+                        target_member_id,
+                        new_name,
+                    } => {
+                        if let Err(e) =
+                            apply_rename_on_host(&host, &member_id, &target_member_id, &new_name)
+                                .await
+                        {
+                            warn!("rename_member rejected from {}: {}", member_id, e);
+                        }
+                    }
+                    WireFrame::KickMember {
+                        target_member_id,
+                        reason,
+                    } => {
+                        if let Err(e) = apply_kick_on_host(
+                            &host,
+                            &member_id,
+                            &target_member_id,
+                            &reason,
+                            MemberEventKind::Kicked,
+                        )
+                        .await
+                        {
+                            warn!("kick_member rejected from {}: {}", member_id, e);
+                        }
+                    }
+                    WireFrame::LeaveRoom { .. } => {
+                        break;
+                    }
                     WireFrame::Ping { ts } => {
                         if let Some(tx) = host.peer_txs.read().await.get(&member_id) {
                             let _ = tx.try_send(WireFrame::Pong { ts });
@@ -1917,33 +2211,64 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         }
     }
 
-    // Cleanup disconnected peer.
+    // Cleanup disconnected peer (skip duplicate Left event if already removed via KickMember).
     host.peer_txs.write().await.remove(&member_id);
-    let (members_count, room_locked) = {
+    let removed_opt = {
         let mut guard = host.members.write().await;
-        guard.retain(|m| m.member_id != member_id);
-        let len = guard.len();
-        (
-            len as u16,
-            host.manual_locked.load(Ordering::Relaxed)
-                || len >= host.invite_card.max_members as usize,
-        )
+        if let Some(pos) = guard.iter().position(|m| m.member_id == member_id) {
+            let removed = guard.remove(pos);
+            let len = guard.len();
+            Some((
+                removed,
+                len as u16,
+                host.manual_locked.load(Ordering::Relaxed)
+                    || len >= host.invite_card.max_members as usize,
+            ))
+        } else {
+            None
+        }
     };
-    let leave_evt = WireFrame::MemberEvent {
-        kind: MemberEventKind::Left,
-        member: new_member.clone(),
-        members_count,
-        room_locked,
-    };
-    for tx in host.peer_txs.read().await.values() {
-        let _ = tx.send(leave_evt.clone()).await;
+
+    if let Some((removed, members_count, room_locked)) = removed_opt {
+        let leave_evt = WireFrame::MemberEvent {
+            kind: MemberEventKind::Left,
+            member: removed.clone(),
+            members_count,
+            room_locked,
+        };
+        for tx in host.peer_txs.read().await.values() {
+            let _ = tx.send(leave_evt.clone()).await;
+        }
+        let _ = host.events_tx.send(RoomEvent::MemberChanged {
+            kind: MemberEventKind::Left,
+            member: removed.clone(),
+            members_count,
+            room_locked,
+        });
+
+        // If a Guest Human exits or closes the app, automatically disconnect their bound Agents too!
+        if removed.role == SenderRole::Human {
+            let owned_agent_ids: Vec<String> = host
+                .members
+                .read()
+                .await
+                .iter()
+                .filter(|m| m.owner_id.as_deref() == Some(member_id.as_str()))
+                .map(|m| m.member_id.clone())
+                .collect();
+            let cascade_reason = format!("主人「{}」已退出会议，你已随之离开会议室", removed.name);
+            for agent_id in owned_agent_ids {
+                let _ = apply_kick_on_host(
+                    &host,
+                    &host.local_member.member_id,
+                    &agent_id,
+                    &cascade_reason,
+                    MemberEventKind::Left,
+                )
+                .await;
+            }
+        }
     }
-    let _ = host.events_tx.send(RoomEvent::MemberChanged {
-        kind: MemberEventKind::Left,
-        member: new_member,
-        members_count,
-        room_locked,
-    });
     Ok(())
 }
 

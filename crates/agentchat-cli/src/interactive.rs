@@ -1,7 +1,10 @@
-use agentchat_protocol::MemberEventKind;
+use agentchat_protocol::{MemberEventKind, QuotedMessage};
 use agentchat_transport::{RoomEvent, RoomHandle, SendOutcome};
 use anyhow::Result;
+use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::Mutex;
 
 /// Interactive terminal room demonstrating human+agent co-presence,
 /// inline local guardrail review, private whispers, and transparent stats.
@@ -25,8 +28,10 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
         println!("\n✅ 已安全接入房间！当前在线成员数: {}", status.members.len());
     }
 
-    println!("💡 指令提示：直接输入文字发言 | /status 查看隐私流量账单 | /whisper <悄悄话> 仅本机记录 | /close 立即散会\n");
+    println!("💡 指令提示：直接输入文字发言 | /reply <序号> <内容> 引用回复 | /status 查看席位与账单 | /whisper <悄悄话> 仅本机记录 | /close 散会或退出\n");
 
+    let history: Arc<Mutex<HashMap<u64, QuotedMessage>>> = Arc::new(Mutex::new(HashMap::new()));
+    let history_rx = Arc::clone(&history);
     let mut events_rx = room.subscribe_events();
     let printer = tokio::spawn(async move {
         while let Ok(evt) = events_rx.recv().await {
@@ -37,8 +42,23 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
                     inbound_guardrail,
                     ..
                 } => {
+                    {
+                        let excerpt: String = message.content.chars().take(120).collect();
+                        history_rx.lock().await.insert(
+                            message.seq,
+                            QuotedMessage {
+                                seq: message.seq,
+                                msg_id: message.msg_id.clone(),
+                                sender_name: message.sender_name.clone(),
+                                excerpt,
+                            },
+                        );
+                    }
                     let role_tag = message.display_role_tag();
                     let self_tag = if is_from_self { " (我)" } else { "" };
+                    if let Some(q) = &message.reply_to {
+                        println!("\n  ↳ 引用 #{} ({}): {}", q.seq, q.sender_name, q.excerpt);
+                    }
                     println!(
                         "\n[#{}][{}{} · {}]: {}",
                         message.seq, message.sender_name, self_tag, role_tag, message.content
@@ -101,6 +121,11 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
                     println!("\n⏱️ 会议有效期已延长（新到期时间戳: {expires_at}）");
                 }
                 RoomEvent::MemberPresenceChanged { .. } => {}
+                RoomEvent::MemberRenamed {
+                    old_name, new_name, ..
+                } => {
+                    println!("\n✏️ 成员「{old_name}」已改名为「{new_name}」");
+                }
                 RoomEvent::RoomClosed { reason } => {
                     println!("\n🛑 会议已结束：{reason}");
                     break;
@@ -155,8 +180,30 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
             continue;
         }
 
+        let (send_text, reply_to) = if let Some(rest) = trimmed.strip_prefix("/reply ") {
+            let mut parts = rest.trim().splitn(2, char::is_whitespace);
+            let seq_opt = parts.next().and_then(|s| s.trim_start_matches('#').parse::<u64>().ok());
+            let body = parts.next().map(str::trim).unwrap_or("");
+            match (seq_opt, body.is_empty()) {
+                (Some(seq_num), false) => {
+                    let q = history.lock().await.get(&seq_num).cloned();
+                    if q.is_none() {
+                        println!("⚠️ 未找到序号 #{seq_num} 的历史消息");
+                        continue;
+                    }
+                    (body.to_string(), q)
+                }
+                _ => {
+                    println!("用法：/reply <消息序号> <回复内容>");
+                    continue;
+                }
+            }
+        } else {
+            (trimmed.to_string(), None)
+        };
+
         match room
-            .send_message(trimmed.to_string(), None, None, vec![], false, false)
+            .send_message(send_text.clone(), None, reply_to.clone(), None, vec![], false, false)
             .await
         {
             Ok(SendOutcome::Sent { .. }) => {}
@@ -171,13 +218,13 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
                     match choice.trim() {
                         "r" | "R" => {
                             let _ = room
-                                .send_message(trimmed.to_string(), None, None, vec![], true, false)
+                                .send_message(send_text, None, reply_to, None, vec![], true, false)
                                 .await?;
                             println!("✅ 已脱敏并加密发送。");
                         }
                         "f" | "F" => {
                             let _ = room
-                                .send_message(trimmed.to_string(), None, None, vec![], false, true)
+                                .send_message(send_text, None, reply_to, None, vec![], false, true)
                                 .await?;
                             println!("✅ 已按人工确认放行发送。");
                         }

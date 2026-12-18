@@ -88,6 +88,15 @@ pub struct AttachmentMeta {
     pub mime_type: Option<String>,
 }
 
+/// Structured quote/reply reference to an earlier message in the room.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotedMessage {
+    pub seq: u64,
+    pub msg_id: String,
+    pub sender_name: String,
+    pub excerpt: String,
+}
+
 /// A single A2A / human message delivered inside an AgentChat room.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -107,6 +116,9 @@ pub struct ChatMessage {
     /// Explicit `@Name` mentions for multi-agent turn-taking control.
     #[serde(default)]
     pub mentions: Vec<String>,
+    /// Optional quoted message reference for clear multi-party / multi-agent threading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<QuotedMessage>,
     /// Optional A2A Task ID correlation field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a2a_task_id: Option<String>,
@@ -227,6 +239,8 @@ pub enum WireFrame {
         #[serde(default)]
         sender_role_override: Option<SenderRole>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<QuotedMessage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         a2a_task_id: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<AttachmentMeta>,
@@ -260,7 +274,25 @@ pub enum WireFrame {
     UpdatePresence { listening: bool },
     /// Host -> All broadcast of a member's listening status change.
     MemberPresenceChanged { member_id: String, listening: bool },
-    /// Host -> All room teardown notification.
+    /// Client -> Host request to rename a member (allowed for self, verified owner, or room Host).
+    RenameMember {
+        target_member_id: String,
+        new_name: String,
+    },
+    /// Host -> All broadcast when a member (especially an Agent) has been renamed.
+    MemberRenamed {
+        member_id: String,
+        old_name: String,
+        new_name: String,
+    },
+    /// Client -> Host request to remove/kick a member (allowed for verified owner of an Agent, or room Host).
+    KickMember {
+        target_member_id: String,
+        reason: String,
+    },
+    /// Guest -> Host graceful leave notification (Host also disconnects Guest's bound Agents).
+    LeaveRoom { reason: String },
+    /// Host -> All room teardown notification (or targeted notice when kicked).
     RoomClosed { reason: String },
     /// Keepalive.
     Ping { ts: i64 },

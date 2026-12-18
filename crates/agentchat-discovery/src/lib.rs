@@ -941,7 +941,7 @@ pub fn prepare_bot_launch_command(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    match bot.launch_kind {
+    let prepared_res: Result<PreparedBotCommand> = match bot.launch_kind {
         LaunchKind::OrcaBot => {
             let target_name = bot
                 .launch_target
@@ -1200,6 +1200,70 @@ pub fn prepare_bot_launch_command(
                 bot.display_name
             )
         }
+    };
+    #[allow(unused_mut)]
+    let mut prepared = prepared_res?;
+
+    #[cfg(windows)]
+    adapt_windows_batch_command(&mut prepared);
+
+    Ok(prepared)
+}
+
+/// On Windows, npm global CLIs (such as `codex.cmd`, `claude.cmd`, `gemini.cmd`, `openclaw.cmd`)
+/// are `.cmd` batch wrappers. Passing multi-line prompts to `.cmd` fails Rust's CVE-2024-24576
+/// batch escaping check (`InvalidInput`). Unwrap standard npm `.cmd` shims directly to `node.exe`
+/// + JS entrypoint when possible, and sanitize newlines for any remaining `.cmd`/`.bat` scripts.
+#[cfg(any(windows, test))]
+fn extract_npm_cmd_js_target(cmd_contents: &str) -> Option<String> {
+    for prefix in ["\"%dp0%\\", "\"%~dp0\\", "\"%dp0%/", "\"%~dp0/"] {
+        if let Some(start_idx) = cmd_contents.find(prefix) {
+            let rest = &cmd_contents[start_idx + prefix.len()..];
+            if let Some(end_idx) = rest.find('"') {
+                let rel = rest[..end_idx].trim();
+                let lower = rel.to_ascii_lowercase();
+                if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+                    return Some(rel.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn adapt_windows_batch_command(prepared: &mut PreparedBotCommand) {
+    let lower = prepared.program.to_ascii_lowercase();
+    if !lower.ends_with(".cmd") && !lower.ends_with(".bat") {
+        return;
+    }
+
+    let cmd_path = PathBuf::from(&prepared.program);
+    if let (Ok(contents), Some(cmd_dir)) = (std::fs::read_to_string(&cmd_path), cmd_path.parent()) {
+        if let Some(rel_js) = extract_npm_cmd_js_target(&contents) {
+            let js_path = cmd_dir.join(rel_js.replace('\\', std::path::MAIN_SEPARATOR_STR));
+            if js_path.is_file() {
+                let node_exe = cmd_dir
+                    .join("node.exe")
+                    .is_file()
+                    .then(|| cmd_dir.join("node.exe"))
+                    .or_else(|| find_in_path(&["node"]));
+                if let Some(node_bin) = node_exe {
+                    prepared.program = node_bin.display().to_string();
+                    prepared.args.insert(0, js_path.display().to_string());
+                    return;
+                }
+            }
+        }
+    }
+
+    // Fallback for non-npm `.cmd`/`.bat`: flatten newlines so Win32 batch execution won't reject args.
+    for arg in &mut prepared.args {
+        if arg.contains('\n') || arg.contains('\r') {
+            *arg = arg
+                .replace("\r\n", " ")
+                .replace(['\r', '\n'], " ");
+        }
     }
 }
 
@@ -1256,36 +1320,55 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
         .map(|p| env::split_paths(&p).collect())
         .unwrap_or_default();
     if let Some(home) = dirs::home_dir() {
-        for extra in [
+        let mut extras = vec![
             home.join(".local/bin"),
             home.join(".cargo/bin"),
             home.join(".npm-global/bin"),
             home.join(".volta/bin"),
             home.join(".bun/bin"),
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/usr/local/bin"),
-        ] {
+        ];
+        if cfg!(windows) {
+            if let Some(appdata) = env::var_os("APPDATA") {
+                extras.push(PathBuf::from(appdata).join("npm"));
+            }
+            extras.push(home.join("scoop").join("shims"));
+        } else {
+            extras.push(PathBuf::from("/opt/homebrew/bin"));
+            extras.push(PathBuf::from("/usr/local/bin"));
+        }
+        for extra in extras {
             if !dirs_to_search.contains(&extra) {
                 dirs_to_search.push(extra);
             }
         }
     }
-    let exts: &[&str] = if cfg!(windows) {
-        &["", ".exe", ".cmd", ".bat"]
+
+    // On Windows, NEVER match extensionless POSIX shell scripts (e.g. `AppData\Roaming\npm\codex`),
+    // which cannot be spawned by Win32 CreateProcess. Prefer native `.exe` across PATH first,
+    // then `.cmd` / `.bat` / `.com`.
+    if cfg!(windows) {
+        for ext in [".exe", ".cmd", ".bat", ".com"] {
+            for dir in &dirs_to_search {
+                for name in names {
+                    let candidate = dir.join(format!("{name}{ext}"));
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        None
     } else {
-        &[""]
-    };
-    for dir in dirs_to_search {
-        for name in names {
-            for ext in exts {
-                let candidate = dir.join(format!("{name}{ext}"));
+        for dir in &dirs_to_search {
+            for name in names {
+                let candidate = dir.join(name);
                 if candidate.is_file() {
                     return Some(candidate);
                 }
             }
         }
+        None
     }
-    None
 }
 
 fn path_to_string(p: PathBuf) -> String {
@@ -1304,5 +1387,15 @@ mod tests {
             "/usr/local/bin/agentchat"
         );
         assert_eq!(v["mcpServers"]["agentchat"]["args"][0], "mcp");
+    }
+
+    #[test]
+    fn extracts_npm_cmd_shim_js_entry() {
+        let sample = r#"@ECHO off
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_modules\@openai\codex\bin\codex.js" %*"#;
+        assert_eq!(
+            extract_npm_cmd_js_target(sample).as_deref(),
+            Some(r"node_modules\@openai\codex\bin\codex.js")
+        );
     }
 }

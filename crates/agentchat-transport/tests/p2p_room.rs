@@ -1,4 +1,4 @@
-use agentchat_protocol::{AgentCardSummary, InviteCard, SenderRole};
+use agentchat_protocol::{AgentCardSummary, InviteCard, QuotedMessage, SenderRole};
 use agentchat_transport::{GuestConfig, HostConfig, RelayConfig, RoomEvent, RoomHandle, SendOutcome};
 use std::time::Duration;
 
@@ -91,6 +91,7 @@ async fn e2e_p2p_1v1_lock_passcode_and_guardrail() {
             "这是我的密钥 sk-proj-abcdefghijklmnopqrstuvwxyz123456".to_string(),
             None,
             None,
+            None,
             vec![],
             false,
             false,
@@ -103,6 +104,7 @@ async fn e2e_p2p_1v1_lock_passcode_and_guardrail() {
     let redacted_send = guest
         .send_message(
             "这是我的密钥 sk-proj-abcdefghijklmnopqrstuvwxyz123456".to_string(),
+            None,
             None,
             Some("task-1".to_string()),
             vec![],
@@ -138,6 +140,7 @@ async fn e2e_p2p_1v1_lock_passcode_and_guardrail() {
     host.send_message(
         "@Bob 预算按 5 万敲定，直接整理排期吧！".to_string(),
         Some(SenderRole::Human),
+        None,
         None,
         vec![],
         false,
@@ -218,6 +221,7 @@ async fn e2e_p2p_host_star_group_3_members() {
     guest1
         .send_message(
             "@WorkBuddy 你好，请核对一下这份需求！".to_string(),
+            None,
             None,
             None,
             vec![],
@@ -461,6 +465,166 @@ async fn e2e_owner_binding_private_whisper_and_approval() {
     assert!(b_dec.approved);
     assert_eq!(b_dec.decided_by_name, "朋友小李");
     assert_eq!(b_dec.owner_note, "可以发公开字段");
+
+    host.close("测试完成").await.expect("close");
+}
+
+#[tokio::test]
+async fn e2e_rename_agent_quote_reply_kick_and_guest_cascade_leave() {
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "多方改名与引用测试".to_string(),
+        host_name: "Alice".to_string(),
+        host_role: SenderRole::Human,
+        agent_card: test_card("Alice"),
+        ttl_seconds: 600,
+        idle_timeout_seconds: 0,
+        max_members: 6,
+        max_turns: 30,
+        passcode: Some("112233".to_string()),
+        require_passcode: true,
+        relay: RelayConfig::Disabled,
+        signaling_url: None,
+        auth_token: None,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("host start");
+
+    let card = host.invite_card();
+    let host_owner_token = host.owner_token().expect("host owner_token");
+
+    // 1. Host pulls in their own Agent "Codex"
+    let host_agent = RoomHandle::join_guest(GuestConfig {
+        invite_card: card.clone(),
+        passcode: Some("112233".to_string()),
+        owner_token: Some(host_owner_token),
+        member_name: "Codex".to_string(),
+        role: SenderRole::Agent,
+        agent_card: test_card("Codex"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("host_agent join");
+    let mut host_agent_rx = host_agent.subscribe_events();
+    let host_agent_id = host_agent.status().await.local_member_id;
+
+    // 2. Host renames their own Agent "Codex" -> "后端架构师"
+    host.rename_member(&host_agent_id, "后端架构师")
+        .await
+        .expect("rename agent");
+
+    let renamed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RoomEvent::MemberRenamed {
+                old_name,
+                new_name,
+                is_self: true,
+                ..
+            }) = host_agent_rx.recv().await
+            {
+                return (old_name, new_name);
+            }
+        }
+    })
+    .await
+    .expect("agent must receive self rename event");
+    assert_eq!(renamed, ("Codex".to_string(), "后端架构师".to_string()));
+    assert_eq!(host_agent.local_member_name(), "后端架构师");
+
+    // 3. Renamed Agent sends a quoted reply and carries its NEW sender_name!
+    let mut host_rx = host.subscribe_events();
+    host_agent
+        .send_message(
+            "@Alice 已收到需求".to_string(),
+            None,
+            Some(QuotedMessage {
+                seq: 1,
+                msg_id: "m-1".to_string(),
+                sender_name: "Alice".to_string(),
+                excerpt: "请确认接口版本".to_string(),
+            }),
+            None,
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .expect("agent quoted send");
+
+    let received = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RoomEvent::MessageReceived {
+                message,
+                is_from_self: false,
+                ..
+            }) = host_rx.recv().await
+            {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("host receives quoted message");
+    assert_eq!(received.sender_name, "后端架构师");
+    assert_eq!(received.reply_to.as_ref().map(|q| q.seq), Some(1));
+
+    // 4. Host kicks their own Agent -> Agent immediately receives RoomClosed!
+    host.kick_member(&host_agent_id, "主人已请你撤出本次会议")
+        .await
+        .expect("kick agent");
+    let kick_reason = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RoomEvent::RoomClosed { reason }) = host_agent_rx.recv().await {
+                return reason;
+            }
+        }
+    })
+    .await
+    .expect("kicked agent must receive room_closed");
+    assert!(kick_reason.contains("撤出"));
+
+    // 5. Guest Human joins + pulls in their own Agent -> when Guest leaves, Guest's Agent auto-exits!
+    let guest_human = RoomHandle::join_guest(GuestConfig {
+        invite_card: card.clone(),
+        passcode: Some("112233".to_string()),
+        owner_token: None,
+        member_name: "Bob".to_string(),
+        role: SenderRole::Human,
+        agent_card: test_card("Bob"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest_human join");
+    let guest_owner_token = guest_human.owner_token().expect("guest issued owner token");
+
+    let guest_agent = RoomHandle::join_guest(GuestConfig {
+        invite_card: card,
+        passcode: Some("112233".to_string()),
+        owner_token: Some(guest_owner_token),
+        member_name: "WorkBuddy".to_string(),
+        role: SenderRole::Agent,
+        agent_card: test_card("WorkBuddy"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest_agent join");
+    let mut guest_agent_rx = guest_agent.subscribe_events();
+
+    guest_human.close("参会者主动退出").await.expect("guest leave");
+
+    let cascade_reason = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RoomEvent::RoomClosed { reason }) = guest_agent_rx.recv().await {
+                return reason;
+            }
+        }
+    })
+    .await
+    .expect("guest's bound agent must auto-exit when guest human leaves");
+    assert!(cascade_reason.contains("Bob"));
 
     host.close("测试完成").await.expect("close");
 }
